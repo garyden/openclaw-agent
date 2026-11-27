@@ -19,7 +19,7 @@ python3.13 -m venv .venv
 
 | Environment | CRM XML | Configuration |
 | --- | --- | --- |
-| `development` (default) | Ignored `memory/development.xml` in each checkout. Set `CRM_MEMORY_PATH` to override it with a development-only store. | Copy `.env.example` to ignored `.env.development` in each checkout. Existing process variables take precedence. |
+| `development` (default) | Ignored `memory/development.xml` in each checkout. A `CRM_MEMORY_PATH` override must resolve to a file beneath that checkout's `memory/` directory. | Copy `.env.example` to ignored `.env.development` in each checkout. Existing process variables take precedence. |
 | `testing` | A per-process temporary directory by default. Explicit test paths must resolve under the system temporary directory and outside Git checkouts. | The safe runner clears inherited credentials, sets `APP_ENV=testing`, and uses synthetic fixtures and mocked services. |
 | `production` | Explicit absolute `CRM_MEMORY_PATH` to an existing, readable and writable regular XML file with a `<memory>` root, outside every Git checkout. The containing directory must support atomic writes. | Set `APP_ENV=production` and supply credentials in the Mac mini service environment. Production does not load dotenv files. |
 
@@ -27,20 +27,28 @@ Keep development credentials on the MacBook and Mac mini separate from the Mac
 mini production service credentials. Give the production service a dedicated
 account and keep its data and secrets in private locations accessible to that
 account. Each Telegram bot instance needs its own token if it runs at the same
-time. Configure both owner and chat allowlists for each instance. Run
+time. Configure both owner and chat allowlists for each instance. The optional
+`TELEGRAM_ALLOWED_USER_IDS` is a comma-separated list of positive Telegram user
+IDs for daily CRM access. Leave it unset or blank for owner-only access. Daily
+users and owners both need an allowed chat. Daily users share the instance's CRM
+records, while pending previews and drafts belong to their originating user and
+chat. Use private chats for CRM work. Run
 `.venv/bin/python -B bot.py` from the intended checkout once its environment is
 configured. Keep the process environment fixed for the lifetime of the bot.
 
 All CRM commands and legacy property and memory commands share the selected
 store. Relative `CRM_MEMORY_PATH` overrides in development and testing resolve
-from the checkout. Production rejects missing, malformed, inaccessible, and
-checkout-local files before Telegram initialization. It validates symlink
+from the checkout. Development rejects a symlinked `memory/` directory, paths
+that resolve outside it, and hard-linked stores. Production rejects missing,
+malformed, inaccessible, and checkout-local files before Telegram initialization. It validates symlink
 targets and rejects hard-linked production files. Startup leaves existing
 production XML untouched. Authorized edits use atomic replacement.
 
 Development and testing can generate drafts, while SMTP delivery is available
-only in production. Production still requires an authorized owner to issue
-`/confirm_send_email` for a pending sendable draft.
+only in production. An Owner must use `/send_last_email` to preview the exact
+recipient, subject, and body, then use `/confirm_send_email` in the same chat
+within five minutes. An edited draft or changed recipient requires a fresh
+preview.
 
 ## Migrate an existing production store
 

@@ -146,7 +146,7 @@ class FollowupQueryTest(unittest.IsolatedAsyncioTestCase):
         with patch('daily_brief.application_today', return_value=TODAY):
             self.handler.today_provider = lambda: daily_brief.application_today()
             reply = await self.ask('今天需要联系谁？')
-            brief = bot.build_daily_brief_message(7)
+            brief = bot.build_daily_brief_message((7, 70))
         self.assertIn('Today Test', reply)
         self.assertIn('Today Test', brief)
         self.assertNotIn('明天测试', brief)

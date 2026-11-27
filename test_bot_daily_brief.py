@@ -41,7 +41,8 @@ class FakeMessage:
 class FakeUpdate:
     def __init__(self, user_id=123):
         self.message = FakeMessage("/daily_brief")
-        self.effective_user = types.SimpleNamespace(id=user_id)
+        self.effective_user = types.SimpleNamespace(id=user_id, is_bot=False)
+        self.effective_chat = types.SimpleNamespace(id=user_id)
 
 
 class BotDailyBriefTest(unittest.IsolatedAsyncioTestCase):
@@ -55,11 +56,11 @@ class BotDailyBriefTest(unittest.IsolatedAsyncioTestCase):
     async def test_command_reads_crm_and_current_users_draft_without_actions(self):
         update = FakeUpdate(user_id=123)
         client = {"name": "Amy Wang", "next_followup": "2026-07-20"}
-        bot.pending_email_drafts[123] = {
+        bot.pending_email_drafts[(123, 123)] = {
             "client_name": "Lisa Chen",
             "draft": {"subject": "Happy Birthday", "body": "Private body"},
         }
-        bot.pending_email_drafts[999] = {
+        bot.pending_email_drafts[(999, 999)] = {
             "client_name": "Other User Client",
             "draft": {"subject": "Other", "body": "Other private body"},
         }
@@ -131,7 +132,7 @@ class BotDailyBriefTest(unittest.IsolatedAsyncioTestCase):
         app = MagicMock()
         builder = MagicMock()
         builder.token.return_value.build.return_value = app
-        command_handler = MagicMock(side_effect=lambda name, handler: ("command", name, handler))
+        command_handler = MagicMock(side_effect=lambda name, handler, **kwargs: ("command", name, handler))
         message_handler = MagicMock(side_effect=lambda *args: ("message", args))
         fake_filters = MagicMock()
 

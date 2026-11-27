@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 from telegram.error import Conflict
 
-from authorization import owner_only
+from authorization import crm_user_only, owner_only
 from crm_logging import configure_logging, log_event, SafeEventFormatter, classify_telegram_error
 
 ENV = {'TELEGRAM_OWNER_IDS': '7', 'TELEGRAM_ALLOWED_CHAT_IDS': '7'}
@@ -84,7 +84,7 @@ class LoggingTest(unittest.IsolatedAsyncioTestCase):
                 return 'done'
 
             guarded = owner_only(callback, command_name='add_client')
-            event = SimpleNamespace(effective_user=SimpleNamespace(id=7),
+            event = SimpleNamespace(effective_user=SimpleNamespace(id=7, is_bot=False),
                                     effective_chat=SimpleNamespace(id=7),
                                     message=SimpleNamespace(text='/add_client ' + PRIVATE))
             with patch.dict(os.environ, ENV, clear=True):
@@ -106,7 +106,7 @@ class LoggingTest(unittest.IsolatedAsyncioTestCase):
             raise RuntimeError(PRIVATE)
 
         guarded = owner_only(callback, command_name='get_client')
-        event = SimpleNamespace(effective_user=SimpleNamespace(id=7),
+        event = SimpleNamespace(effective_user=SimpleNamespace(id=7, is_bot=False),
                                 effective_chat=SimpleNamespace(id=7))
         with patch.dict(os.environ, ENV, clear=True):
             with self.assertRaises(RuntimeError):
@@ -173,9 +173,9 @@ class LoggingTest(unittest.IsolatedAsyncioTestCase):
         callback = AsyncMock()
         guarded = owner_only(callback, command_name='tour')
         events = [
-            (SimpleNamespace(effective_user=SimpleNamespace(id=8),
+            (SimpleNamespace(effective_user=SimpleNamespace(id=8, is_bot=False),
                              effective_chat=SimpleNamespace(id=7)), 'owner_not_allowed'),
-            (SimpleNamespace(effective_user=SimpleNamespace(id=7),
+            (SimpleNamespace(effective_user=SimpleNamespace(id=7, is_bot=False),
                              effective_chat=SimpleNamespace(id=8)), 'chat_not_allowed'),
             (SimpleNamespace(effective_user=None, effective_chat=None), 'missing_identity'),
         ]
@@ -197,7 +197,7 @@ class LoggingTest(unittest.IsolatedAsyncioTestCase):
         with (patch.dict(os.environ, ENV, clear=True),
               patch('authorization.monotonic', side_effect=[0, 1, 59.9, 60])):
             for user in [8, 9, 10, 11]:
-                event = SimpleNamespace(effective_user=SimpleNamespace(id=user),
+                event = SimpleNamespace(effective_user=SimpleNamespace(id=user, is_bot=False),
                                         effective_chat=SimpleNamespace(id=7))
                 await guarded(event, None)
         self.assertEqual(self.stream.getvalue(),
@@ -208,7 +208,7 @@ class LoggingTest(unittest.IsolatedAsyncioTestCase):
     async def test_malformed_allowlists_remain_denied_without_values_in_logs(self):
         callback = AsyncMock()
         guarded = owner_only(callback)
-        event = SimpleNamespace(effective_user=SimpleNamespace(id=7),
+        event = SimpleNamespace(effective_user=SimpleNamespace(id=7, is_bot=False),
                                 effective_chat=SimpleNamespace(id=7))
         with patch.dict(os.environ, {**ENV, 'TELEGRAM_OWNER_IDS': PRIVATE}, clear=True):
             await guarded(event, None)
@@ -218,6 +218,24 @@ class LoggingTest(unittest.IsolatedAsyncioTestCase):
                          'WARNING Authorization rejected: owner_not_allowed\n'
                          'WARNING Authorization rejected: chat_not_allowed\n')
         callback.assert_not_awaited()
+
+    async def test_daily_authorization_logs_only_static_categories_and_commands(self):
+        callback = AsyncMock()
+        guarded = crm_user_only(callback, command_name='tour')
+        event = SimpleNamespace(effective_user=SimpleNamespace(id=87654321, is_bot=False),
+                                effective_chat=SimpleNamespace(id=98765432),
+                                message=SimpleNamespace(text=PRIVATE))
+        env = {**ENV, 'TELEGRAM_ALLOWED_CHAT_IDS': '98765432'}
+        with patch.dict(os.environ, {**env, 'TELEGRAM_ALLOWED_USER_IDS': PRIVATE}, clear=True):
+            await guarded(event, None)
+        with patch.dict(os.environ, {**env, 'TELEGRAM_ALLOWED_USER_IDS': '87654321'}, clear=True):
+            await guarded(event, None)
+        callback.assert_awaited_once()
+        logs = self.stream.getvalue()
+        self.assertIn('Authorization rejected:', logs)
+        self.assertIn('tour', logs)
+        for private in (PRIVATE, '87654321', '98765432'):
+            self.assertNotIn(private, logs)
 
     async def test_telegram_error_categories_never_format_exception_or_update(self):
         import bot

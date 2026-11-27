@@ -13,11 +13,12 @@ from crm_logging import (
 )
 from voice_draft_diagnostics import VoiceDraftDiagnostics, analyze_synthetic_transcript
 from datetime import date, datetime, time
+from time import monotonic
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from openai import OpenAI
 
 from app_config import load_settings, read_app_env, ConfigurationError
-from authorization import owner_only, allowed_chat
+from authorization import allowed_chat, authorized, crm_user_only, owner_only
 from natural_crm import NaturalCRM, parse_request as parse_crm_request
 from ai_parser import parse_user_intent
 from utils import debug, parse_city_state
@@ -82,6 +83,7 @@ def initialize_runtime():
     return settings
 
 pending_email_drafts = {}
+EMAIL_SEND_PREVIEW_TTL_SECONDS = 300
 pending_client_imports = {}
 pending_client_actions = {}
 pending_tours = set()
@@ -116,8 +118,14 @@ VOICE_ROUTER_INTENTS = {
 }
 
 
-def store_pending_email_draft(user_id: int, client: dict, draft: dict) -> None:
-    pending_email_drafts[user_id] = {
+def pending_key(update: Update) -> tuple[int, int] | None:
+    user = update.effective_user
+    chat = update.effective_chat
+    return (user.id, chat.id) if user is not None and chat is not None else None
+
+
+def store_pending_email_draft(key: tuple[int, int], client: dict, draft: dict) -> None:
+    pending_email_drafts[key] = {
         "client_name": client.get("name", ""),
         "draft": draft,
     }
@@ -216,7 +224,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Hi, I am your real estate copilot.\n\n"
         "I can help you manage clients, update follow-ups by voice, draft birthday emails, "
-        "revise drafts, and send reviewed emails.\n\n"
+        "revise drafts, and help owners send reviewed emails.\n\n"
         "Type /tour for a guided introduction or /help to see examples."
     )
 
@@ -230,7 +238,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "List clients:\n"
         "/list_clients\n"
         "Voice: list clients\n\n"
-        "Import clients from Excel:\n"
+        "Import clients from Excel (Owner only):\n"
         "/client_import_template\n"
         "/import_clients\n\n"
         "Daily brief:\n"
@@ -240,7 +248,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Voice: get client Mary Lee\n\n"
         "Update client:\n"
         "Voice: update client Mary Lee, status touring, next follow up 2026 July 10\n\n"
-        "Remove client safely:\n"
+        "Remove client safely (Owner only):\n"
         "/delete_client Mary Lee\n"
         "Voice: remove Mary Lee\n"
         "Then confirm or cancel the deletion preview.\n\n"
@@ -250,39 +258,39 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Revise email draft:\n"
         "Voice after a draft: make it warmer\n"
         "Voice after a draft: add a more personal closing\n\n"
-        "Send reviewed draft:\n"
+        "Send reviewed draft (Owner only):\n"
         "/send_last_email to review before sending\n"
         "/confirm_send_email to send\n"
-        "/cancel_email to cancel"
+        "/cancel_email to discard your draft (both roles)"
     )
 
 
 async def tour_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id if update.effective_user is not None else None
-    if user_id is None:
+    key = pending_key(update)
+    if key is None:
         await update.message.reply_text("Could not identify the current Telegram user.")
         return
 
-    pending_tours.add(user_id)
+    pending_tours.add(key)
     profile_name = str(agent_profile.get("agent_name") or "").strip()
     await update.message.reply_text(format_tour_menu(profile_name))
 
 
 async def cancel_tour_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id if update.effective_user is not None else None
-    if user_id is None or user_id not in pending_tours:
+    key = pending_key(update)
+    if key is None or key not in pending_tours:
         await update.message.reply_text("No guided tour is currently active.")
         return
 
-    pending_tours.remove(user_id)
+    pending_tours.remove(key)
     await update.message.reply_text(
         "Tour finished. You can use /tour anytime, or /help for command examples."
     )
 
 
 async def handle_tour_reply(update: Update, user_text: str) -> bool:
-    user_id = update.effective_user.id if update.effective_user is not None else None
-    if user_id is None or user_id not in pending_tours:
+    key = pending_key(update)
+    if key is None or key not in pending_tours:
         return False
 
     # Read-only follow-up queries/drafts may interrupt guidance; numeric tour replies still work.
@@ -339,12 +347,12 @@ async def client_import_template_command(update: Update, context: ContextTypes.D
 
 
 async def import_clients_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id if update.effective_user is not None else None
-    if user_id is None:
+    key = pending_key(update)
+    if key is None:
         await update.message.reply_text("Could not identify the current Telegram user.")
         return
 
-    pending_client_imports[user_id] = {"status": "awaiting_upload"}
+    pending_client_imports[key] = {"status": "awaiting_upload"}
     await update.message.reply_text(
         "Please upload the completed client_import_template.xlsx file.\n"
         "No clients will be imported until you use /confirm_import_clients."
@@ -352,11 +360,11 @@ async def import_clients_command(update: Update, context: ContextTypes.DEFAULT_T
 
 
 async def handle_client_import_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id if update.effective_user is not None else None
+    key = pending_key(update)
     document = update.message.document if update.message is not None else None
-    if user_id is None or document is None:
+    if key is None or document is None:
         return
-    if pending_client_imports.get(user_id, {}).get("status") != "awaiting_upload":
+    if pending_client_imports.get(key, {}).get("status") != "awaiting_upload":
         await update.message.reply_text("Use /import_clients before uploading an Excel file.")
         return
 
@@ -374,13 +382,13 @@ async def handle_client_import_document(update: Update, context: ContextTypes.DE
 
         rows = parse_client_workbook(temp_path)
         preview = build_import_preview(rows, crm.list_clients())
-        pending_client_imports[user_id] = {
+        pending_client_imports[key] = {
             "status": "ready_for_confirmation",
             "preview": preview,
         }
         await update.message.reply_text(format_import_preview(preview))
     except Exception as exc:
-        pending_client_imports[user_id] = {"status": "awaiting_upload"}
+        pending_client_imports[key] = {"status": "awaiting_upload"}
         await update.message.reply_text(f"Could not read client workbook: {exc}")
     finally:
         if temp_path and os.path.exists(temp_path):
@@ -388,8 +396,8 @@ async def handle_client_import_document(update: Update, context: ContextTypes.DE
 
 
 async def confirm_import_clients_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id if update.effective_user is not None else None
-    record = pending_client_imports.get(user_id) if user_id is not None else None
+    key = pending_key(update)
+    record = pending_client_imports.get(key) if key is not None else None
     if not record or record.get("status") != "ready_for_confirmation":
         await update.message.reply_text("There is no client import waiting for confirmation.")
         return
@@ -411,30 +419,30 @@ async def confirm_import_clients_command(update: Update, context: ContextTypes.D
         )
         return
 
-    del pending_client_imports[user_id]
+    del pending_client_imports[key]
     await update.message.reply_text(
         f"Client import complete: {len(imported)} clients added."
     )
 
 
 async def cancel_import_clients_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id if update.effective_user is not None else None
-    if user_id is None or user_id not in pending_client_imports:
+    key = pending_key(update)
+    if key is None or key not in pending_client_imports:
         await update.message.reply_text("There is no pending client import.")
         return
 
-    del pending_client_imports[user_id]
+    del pending_client_imports[key]
     await update.message.reply_text("Client import canceled. No clients were added.")
 
 
 async def daily_brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id if update.effective_user is not None else None
-    await update.message.reply_text(build_daily_brief_message(user_id))
+    key = pending_key(update)
+    await update.message.reply_text(build_daily_brief_message(key))
 
 
-def build_daily_brief_message(user_id: int | None, today: date | None = None) -> str:
+def build_daily_brief_message(key: tuple[int, int] | None, today: date | None = None) -> str:
     clients = crm.list_clients()
-    pending_drafts = get_pending_draft_summaries(user_id)
+    pending_drafts = get_pending_draft_summaries(key)
     if today is None:
         brief = build_daily_brief(clients, pending_drafts)
     else:
@@ -504,7 +512,7 @@ async def automatic_daily_brief_job(context: ContextTypes.DEFAULT_TYPE):
         debug("Automatic Daily Brief already sent today; skipping duplicate")
         return
 
-    text = build_daily_brief_message(chat_id, today=today)
+    text = build_daily_brief_message((chat_id, chat_id), today=today)
     await context.bot.send_message(chat_id=chat_id, text=text)
     _daily_brief_last_sent[chat_id] = today
 
@@ -534,11 +542,11 @@ def register_automatic_daily_brief(app) -> bool:
     return True
 
 
-def get_pending_draft_summaries(user_id: int | None) -> list[dict]:
-    if user_id is None:
+def get_pending_draft_summaries(key: tuple[int, int] | None) -> list[dict]:
+    if key is None:
         return []
 
-    record = pending_email_drafts.get(user_id)
+    record = pending_email_drafts.get(key)
     draft = get_pending_email_draft(record)
     if draft is None:
         return []
@@ -648,34 +656,50 @@ async def generate_birthday_email_command(update: Update, context: ContextTypes.
         return
 
     draft = generate_birthday_email(client, agent_profile)
-    if update.effective_user is not None:
-        store_pending_email_draft(update.effective_user.id, client, draft)
+    if (key := pending_key(update)) is not None:
+        store_pending_email_draft(key, client, draft)
 
     await update.message.reply_text(format_email_draft_reply(draft))
 
 
+def email_send_content(record: dict, draft: dict) -> tuple[str, str, str]:
+    client_name = get_pending_email_client_name(record)
+    client = crm.get_client(client_name) if client_name else None
+    return ((client or {}).get("email", "").strip(), draft.get("subject", ""), draft.get("body", ""))
+
+
 async def send_last_email_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id if update.effective_user is not None else None
-    pending_record = pending_email_drafts.get(user_id) if user_id is not None else None
+    if not authorized(update):
+        return
+    key = pending_key(update)
+    pending_record = pending_email_drafts.get(key) if key is not None else None
     draft = get_pending_email_draft(pending_record)
 
     if draft is None:
         await update.message.reply_text("No pending email draft.")
         return
 
-    client_name = get_pending_email_client_name(pending_record)
-    client = crm.get_client(client_name) if client_name else None
-    email_address = (client or {}).get("email", "").strip()
-    if not email_address:
+    pending_record.pop("send_preview", None)
+    content = email_send_content(pending_record, draft)
+    if not content[0]:
         await update.message.reply_text("Client does not have an email address.")
         return
 
-    await update.message.reply_text(format_email_send_preview(email_address, draft))
+    preview = format_email_send_preview(*content)
+    if len(preview.encode("utf-16-le")) // 2 <= 4096:
+        await update.message.reply_text(preview)
+    else:
+        for offset in range(0, len(preview), 2000):
+            await update.message.reply_text(preview[offset:offset + 2000])
+    if pending_email_drafts.get(key) is pending_record and get_pending_email_draft(pending_record) is draft:
+        pending_record["send_preview"] = (content, monotonic() + EMAIL_SEND_PREVIEW_TTL_SECONDS)
 
 
 async def confirm_send_email_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id if update.effective_user is not None else None
-    pending_record = pending_email_drafts.get(user_id) if user_id is not None else None
+    if update.message is None or not authorized(update):
+        return
+    key = pending_key(update)
+    pending_record = pending_email_drafts.get(key) if key is not None else None
     draft = get_pending_email_draft(pending_record)
 
     if draft is None:
@@ -686,35 +710,36 @@ async def confirm_send_email_command(update: Update, context: ContextTypes.DEFAU
         await update.message.reply_text("Email sending is disabled outside production.")
         return
 
-    client_name = get_pending_email_client_name(pending_record)
-    client = crm.get_client(client_name) if client_name else None
-    email_address = (client or {}).get("email", "").strip()
-    if not email_address:
-        await update.message.reply_text("Client does not have an email address.")
+    preview = pending_record.pop("send_preview", None)
+    if preview is None or monotonic() >= preview[1]:
+        await update.message.reply_text("Run /send_last_email for a fresh send preview first.")
+        return
+
+    content, _ = preview
+    if email_send_content(pending_record, draft) != content:
+        await update.message.reply_text("The email changed. Run /send_last_email to review it again.")
         return
 
     try:
-        send_email(
-            email_address,
-            draft.get("subject", ""),
-            draft.get("body", ""),
-        )
+        send_email(*content)
     except Exception:
         log_event("request_failed")
-        await update.message.reply_text("Could not send email. Please try again later.")
+        await update.message.reply_text(
+            "Could not confirm email delivery. Check delivery before requesting a new send preview."
+        )
         return
 
-    del pending_email_drafts[user_id]
+    del pending_email_drafts[key]
     await update.message.reply_text("Email sent successfully.")
 
 
 async def cancel_email_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id if update.effective_user is not None else None
-    if user_id is None or user_id not in pending_email_drafts:
+    key = pending_key(update)
+    if key is None or key not in pending_email_drafts:
         await update.message.reply_text("No pending email draft.")
         return
 
-    del pending_email_drafts[user_id]
+    del pending_email_drafts[key]
     await update.message.reply_text("Email draft canceled.")
 
 
@@ -737,13 +762,13 @@ def format_email_draft_reply(draft: dict, title: str = "Birthday email draft") -
     )
 
 
-def format_email_send_preview(email_address: str, draft: dict) -> str:
+def format_email_send_preview(email_address: str, subject: str, body: str) -> str:
     return (
         "Ready to send this email?\n\n"
         f"To: {email_address}\n"
-        f"Subject: {draft.get('subject', '')}\n\n"
-        f"{draft.get('body', '')}\n\n"
-        "/confirm_send_email to send\n"
+        f"Subject: {subject}\n\n"
+        f"{body}\n\n"
+        "/confirm_send_email to send within 5 minutes\n"
         "/cancel_email to cancel"
     )
 
@@ -823,8 +848,8 @@ async def delete_client_command(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def prepare_delete_client(update: Update, client_name: str) -> bool:
-    user_id = update.effective_user.id if update.effective_user is not None else None
-    if user_id is None:
+    key = pending_key(update)
+    if key is None:
         await update.message.reply_text("Could not identify the current Telegram user.")
         return True
 
@@ -839,7 +864,7 @@ async def prepare_delete_client(update: Update, client_name: str) -> bool:
         return True
 
     client = resolution["client"]
-    pending_client_actions[user_id] = {
+    pending_client_actions[key] = {
         "kind": "delete_client",
         "client_name": client.get("name", ""),
     }
@@ -850,29 +875,29 @@ async def prepare_delete_client(update: Update, client_name: str) -> bool:
 async def confirm_delete_client_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
-    user_id = update.effective_user.id if update.effective_user is not None else None
-    action = pending_client_actions.get(user_id) if user_id is not None else None
+    key = pending_key(update)
+    action = pending_client_actions.get(key) if key is not None else None
     if not action or action.get("kind") != "delete_client":
         await update.message.reply_text("No client deletion is waiting for confirmation.")
         return
 
     client_name = str(action.get("client_name") or "")
     if not crm.get_client(client_name) or not crm.delete_client(client_name):
-        del pending_client_actions[user_id]
+        del pending_client_actions[key]
         await update.message.reply_text("Client no longer exists. Nothing was deleted.")
         return
 
-    del pending_client_actions[user_id]
+    del pending_client_actions[key]
     await update.message.reply_text(f"Client deleted: {client_name}")
 
 
 async def cancel_delete_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id if update.effective_user is not None else None
-    action = pending_client_actions.get(user_id) if user_id is not None else None
+    key = pending_key(update)
+    action = pending_client_actions.get(key) if key is not None else None
     if not action or action.get("kind") != "delete_client":
         await update.message.reply_text("No client deletion is waiting for confirmation.")
         return
-    del pending_client_actions[user_id]
+    del pending_client_actions[key]
     await update.message.reply_text("Client deletion canceled. No client was deleted.")
 
 
@@ -1034,7 +1059,7 @@ async def route_voice_intent(
     if intent == "get_client":
         client_name = str(intent_data.get("client_name") or "").strip()
         if not client_name:
-            if DEBUG and heard_text:
+            if DEBUG and heard_text and authorized(update):
                 await update.message.reply_text(
                     format_voice_intent_debug_reply(heard_text, intent_data, client_name)
                 )
@@ -1049,7 +1074,7 @@ async def route_voice_intent(
             return True
         client = resolution.get("client")
         if not client:
-            if DEBUG and heard_text:
+            if DEBUG and heard_text and authorized(update):
                 await update.message.reply_text(
                     format_voice_intent_debug_reply(heard_text, intent_data, client_name)
                 )
@@ -1088,13 +1113,13 @@ async def route_voice_intent(
 
         resolved_name = str(resolution["client"].get("name") or "")
         if resolution["status"] == "likely":
-            user_id = update.effective_user.id if update.effective_user is not None else None
-            if user_id is None:
+            key = pending_key(update)
+            if key is None:
                 await update.message.reply_text(
                     "Could not identify the current Telegram user."
                 )
                 return True
-            pending_client_actions[user_id] = {
+            pending_client_actions[key] = {
                 "kind": "update_client",
                 "client_name": resolved_name,
                 "fields_text": fields_text,
@@ -1118,6 +1143,8 @@ async def route_voice_intent(
         return True
 
     if intent == "delete_client":
+        if not authorized(update):
+            return True
         client_name = str(intent_data.get("client_name") or "").strip()
         if not client_name:
             return False
@@ -1126,7 +1153,7 @@ async def route_voice_intent(
     if intent == "generate_birthday_email":
         client_name = str(intent_data.get("client_name") or "").strip()
         if not client_name:
-            if DEBUG and heard_text:
+            if DEBUG and heard_text and authorized(update):
                 await update.message.reply_text(
                     format_voice_intent_debug_reply(heard_text, intent_data, client_name)
                 )
@@ -1141,7 +1168,7 @@ async def route_voice_intent(
             return True
         client = resolution.get("client")
         if not client:
-            if DEBUG and heard_text:
+            if DEBUG and heard_text and authorized(update):
                 await update.message.reply_text(
                     format_voice_intent_debug_reply(heard_text, intent_data, client_name)
                 )
@@ -1151,8 +1178,8 @@ async def route_voice_intent(
             return True
 
         draft = generate_birthday_email(client, agent_profile)
-        if update.effective_user is not None:
-            store_pending_email_draft(update.effective_user.id, client, draft)
+        if (key := pending_key(update)) is not None:
+            store_pending_email_draft(key, client, draft)
 
         await update.message.reply_text(format_email_draft_reply(draft))
         return True
@@ -1163,8 +1190,8 @@ async def route_voice_intent(
 async def confirm_client_action_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
-    user_id = update.effective_user.id if update.effective_user is not None else None
-    action = pending_client_actions.get(user_id) if user_id is not None else None
+    key = pending_key(update)
+    action = pending_client_actions.get(key) if key is not None else None
     if not action or action.get("kind") != "update_client":
         await update.message.reply_text("No client update is waiting for confirmation.")
         return
@@ -1177,7 +1204,7 @@ async def confirm_client_action_command(
         log_event("request_failed")
         await update.message.reply_text(f"Could not update client: {exc}")
         return
-    del pending_client_actions[user_id]
+    del pending_client_actions[key]
     await update.message.reply_text(
         "Client updated from voice:\n" + crm.format_client_report(updated)
     )
@@ -1186,12 +1213,12 @@ async def confirm_client_action_command(
 async def cancel_client_action_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
-    user_id = update.effective_user.id if update.effective_user is not None else None
-    action = pending_client_actions.get(user_id) if user_id is not None else None
+    key = pending_key(update)
+    action = pending_client_actions.get(key) if key is not None else None
     if not action or action.get("kind") != "update_client":
         await update.message.reply_text("No client update is waiting for confirmation.")
         return
-    del pending_client_actions[user_id]
+    del pending_client_actions[key]
     await update.message.reply_text("Client update canceled. No information was changed.")
 
 
@@ -1468,8 +1495,8 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 return
 
             log_event("voice_legacy_routed")
-            user_id = update.effective_user.id if update.effective_user is not None else None
-            pending_draft = pending_email_drafts.get(user_id) if user_id is not None else None
+            key = pending_key(update)
+            pending_draft = pending_email_drafts.get(key) if key is not None else None
 
             intent_data = extract_voice_intent_with_openai(text)
             if not intent_data or intent_data.get("intent") == "unknown":
@@ -1487,9 +1514,10 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
                     return
 
                 if isinstance(pending_draft, dict) and "draft" in pending_draft:
+                    pending_draft.pop("send_preview", None)
                     pending_draft["draft"] = revised_draft
                 else:
-                    pending_email_drafts[user_id] = revised_draft
+                    pending_email_drafts[key] = revised_draft
                 await update.message.reply_text(
                     "Updated birthday email draft. Please review before sending.\n\n"
                     f"Subject: {revised_draft.get('subject', '')}\n\n"
@@ -1768,24 +1796,23 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if await natural_crm.handle(update, crm, user_text):
             return
 
+        is_owner = authorized(update)
         if user_text.startswith("AI:"):
-            await handle_ai_debug(update, user_text)
+            if is_owner:
+                await handle_ai_debug(update, user_text)
             return
 
-        if await handle_memory_commands(update, user_text):
-            return
-
-        if await handle_property_analysis(update, user_text):
-            return
-
-        if await handle_property_queries(update, user_text):
-            return
-
-        if await handle_property_management(update, user_text):
-            return
-
-        if await handle_town_commands(update, user_text):
-            return
+        if is_owner:
+            if await handle_memory_commands(update, user_text):
+                return
+            if await handle_property_analysis(update, user_text):
+                return
+            if await handle_property_queries(update, user_text):
+                return
+            if await handle_property_management(update, user_text):
+                return
+            if await handle_town_commands(update, user_text):
+                return
 
         debug("进入兜底分支")
         msg = await update.message.reply_text(f"我收到了：{user_text}")
@@ -1828,30 +1855,34 @@ def main():
         app.add_error_handler(handle_application_error)
 
         app.add_handler(CommandHandler("diagnose_voice_draft", owner_only(diagnose_voice_draft_command, command_name="diagnose_voice_draft")))
-        app.add_handler(CommandHandler("start", owner_only(start, command_name="start")))
-        app.add_handler(CommandHandler("help", owner_only(help_command, command_name="help")))
-        app.add_handler(CommandHandler("tour", owner_only(tour_command, command_name="tour")))
-        app.add_handler(CommandHandler("cancel_tour", owner_only(cancel_tour_command, command_name="cancel_tour")))
-        app.add_handler(CommandHandler("add_client", owner_only(add_client_command, command_name="add_client")))
-        app.add_handler(CommandHandler("list_clients", owner_only(list_clients_command, command_name="list_clients")))
+        app.add_handler(CommandHandler("start", crm_user_only(start, command_name="start")))
+        app.add_handler(CommandHandler("help", crm_user_only(help_command, command_name="help")))
+        app.add_handler(CommandHandler("tour", crm_user_only(tour_command, command_name="tour")))
+        app.add_handler(CommandHandler("cancel_tour", crm_user_only(cancel_tour_command, command_name="cancel_tour")))
+        app.add_handler(CommandHandler("add_client", crm_user_only(add_client_command, command_name="add_client")))
+        app.add_handler(CommandHandler("list_clients", crm_user_only(list_clients_command, command_name="list_clients")))
         app.add_handler(CommandHandler("client_import_template", owner_only(client_import_template_command, command_name="client_import_template")))
         app.add_handler(CommandHandler("import_clients", owner_only(import_clients_command, command_name="import_clients")))
         app.add_handler(CommandHandler("confirm_import_clients", owner_only(confirm_import_clients_command, command_name="confirm_import_clients")))
         app.add_handler(CommandHandler("cancel_import_clients", owner_only(cancel_import_clients_command, command_name="cancel_import_clients")))
-        app.add_handler(CommandHandler("daily_brief", owner_only(daily_brief_command, command_name="daily_brief")))
-        app.add_handler(CommandHandler("get_client", owner_only(get_client_command, command_name="get_client")))
+        app.add_handler(CommandHandler("daily_brief", crm_user_only(daily_brief_command, command_name="daily_brief")))
+        app.add_handler(CommandHandler("get_client", crm_user_only(get_client_command, command_name="get_client")))
         app.add_handler(CommandHandler("delete_client", owner_only(delete_client_command, command_name="delete_client")))
         app.add_handler(CommandHandler("confirm_delete_client", owner_only(confirm_delete_client_command, command_name="confirm_delete_client")))
         app.add_handler(CommandHandler("cancel_delete_client", owner_only(cancel_delete_client_command, command_name="cancel_delete_client")))
-        app.add_handler(CommandHandler("confirm_client_action", owner_only(confirm_client_action_command, command_name="confirm_client_action")))
-        app.add_handler(CommandHandler("cancel_client_action", owner_only(cancel_client_action_command, command_name="cancel_client_action")))
-        app.add_handler(CommandHandler("generate_birthday_email", owner_only(generate_birthday_email_command, command_name="generate_birthday_email")))
+        app.add_handler(CommandHandler("confirm_client_action", crm_user_only(confirm_client_action_command, command_name="confirm_client_action")))
+        app.add_handler(CommandHandler("cancel_client_action", crm_user_only(cancel_client_action_command, command_name="cancel_client_action")))
+        app.add_handler(CommandHandler("generate_birthday_email", crm_user_only(generate_birthday_email_command, command_name="generate_birthday_email")))
         app.add_handler(CommandHandler("send_last_email", owner_only(send_last_email_command, command_name="send_last_email")))
-        app.add_handler(CommandHandler("confirm_send_email", owner_only(confirm_send_email_command, command_name="confirm_send_email")))
-        app.add_handler(CommandHandler("cancel_email", owner_only(cancel_email_command, command_name="cancel_email")))
-        app.add_handler(MessageHandler(filters.VOICE, owner_only(handle_voice_message)))
+        app.add_handler(CommandHandler(
+            "confirm_send_email",
+            owner_only(confirm_send_email_command, command_name="confirm_send_email"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
+        app.add_handler(CommandHandler("cancel_email", crm_user_only(cancel_email_command, command_name="cancel_email")))
+        app.add_handler(MessageHandler(filters.VOICE, crm_user_only(handle_voice_message)))
         app.add_handler(MessageHandler(filters.Document.ALL, owner_only(handle_client_import_document)))
-        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, owner_only(handle_message)))
+        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, crm_user_only(handle_message)))
 
         register_automatic_daily_brief(app)
         stage = "polling_before_init"

@@ -10,7 +10,7 @@ import re
 import unicodedata
 from time import monotonic
 
-from authorization import authorized
+from authorization import crm_authorized
 from client_manager import VALID_STATUSES, normalize_client_status
 from client_reference import resolve_client_reference
 from daily_brief import application_today, build_followup_query
@@ -182,7 +182,7 @@ class NaturalCRM:
         self.profile = profile
 
     def has_pending_draft(self, update):
-        if not authorized(update):
+        if not crm_authorized(update):
             return False
         key = (update.effective_user.id, update.effective_chat.id)
         state = self.pending.get(key)
@@ -190,7 +190,7 @@ class NaturalCRM:
                     and state['intent'] == 'followup_email')
 
     async def handle(self, update, crm, text):
-        if not authorized(update):
+        if not crm_authorized(update):
             return True  # Silent denial, including when called without the outer guard.
         key = (update.effective_user.id, update.effective_chat.id)
         now = self.clock()

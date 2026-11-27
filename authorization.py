@@ -14,18 +14,23 @@ def allowed_chat(chat_id) -> bool:
         return False
 
 
-def rejection_category(update):
+def rejection_category(update, *, allow_daily_users=False):
     user = getattr(update, 'effective_user', None)
     chat = getattr(update, 'effective_chat', None)
     if (user is None or chat is None or type(getattr(user, 'id', None)) is not int
-            or type(getattr(chat, 'id', None)) is not int):
+            or user.id <= 0 or type(getattr(chat, 'id', None)) is not int
+            or chat.id == 0):
         return 'missing_identity'
     try:
         owners = parse_ids(os.getenv('TELEGRAM_OWNER_IDS', ''),
                            'TELEGRAM_OWNER_IDS', positive=True)
+        users = owners
+        if allow_daily_users:
+            users = owners | parse_ids(os.getenv('TELEGRAM_ALLOWED_USER_IDS', ''),
+                                       'TELEGRAM_ALLOWED_USER_IDS', positive=True)
     except ConfigurationError:
         return 'owner_not_allowed'
-    if user.id not in owners or getattr(user, 'is_bot', False):
+    if not owners or user.id not in users or getattr(user, 'is_bot', None) is not False:
         return 'owner_not_allowed'
     if not allowed_chat(chat.id):
         return 'chat_not_allowed'
@@ -34,6 +39,10 @@ def rejection_category(update):
 
 def authorized(update) -> bool:
     return rejection_category(update) is None
+
+
+def crm_authorized(update) -> bool:
+    return rejection_category(update, allow_daily_users=True) is None
 
 
 # Process-wide, bounded to three categories; never retain identities or request data.
@@ -51,10 +60,10 @@ def log_rejection(category):
         log_event('authorization_' + category)
 
 
-def owner_only(callback, *, command_name=None):
+def _guard(callback, *, allow_daily_users, command_name):
     @wraps(callback)
     async def guarded(update, context):
-        category = rejection_category(update)
+        category = rejection_category(update, allow_daily_users=allow_daily_users)
         if category is not None:
             log_rejection(category)
             # No Telegram reply or customer-data access on rejection.
@@ -66,3 +75,11 @@ def owner_only(callback, *, command_name=None):
             log_event('command_completed', command_name)
         return result
     return guarded
+
+
+def owner_only(callback, *, command_name=None):
+    return _guard(callback, allow_daily_users=False, command_name=command_name)
+
+
+def crm_user_only(callback, *, command_name=None):
+    return _guard(callback, allow_daily_users=True, command_name=command_name)

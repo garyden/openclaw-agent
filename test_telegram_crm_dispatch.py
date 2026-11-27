@@ -1,4 +1,5 @@
 """Exercise real PTB filters/Application.process_update offline, with temporary CRM."""
+from copy import deepcopy
 from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,7 +8,7 @@ import json
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from telegram import Chat, Message, MessageEntity, Update, User, Voice
+from telegram import CallbackQuery, Chat, Message, MessageEntity, Update, User, Voice
 from telegram.ext import Application, ApplicationBuilder, ExtBot
 
 from client_manager import ClientManager
@@ -82,7 +83,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
         for mocked in self.forbidden:
             mocked.assert_not_called()
 
-    async def dispatch(self, text, user=7, chat=70, voice=False):
+    async def dispatch(self, text, user=7, chat=70, voice=False, edited=False):
         self.number += 1
         self.reply.reset_mock()
         entities = [MessageEntity(MessageEntity.BOT_COMMAND, 0, len(text.split()[0]))] if text and text.startswith('/') else None
@@ -91,10 +92,159 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                           text=text, entities=entities,
                           voice=Voice('synthetic-audio', 'synthetic-unique', 1) if voice else None)
         message.set_bot(self.app.bot)
-        update = Update(self.number, message=message)
+        update = Update(self.number, edited_message=message) if edited else Update(self.number, message=message)
         update.set_bot(self.app.bot)
         await self.app.process_update(update)
         return ''.join(call.args[0] for call in self.reply.await_args_list)
+
+    async def test_daily_user_can_use_onboarding_crm_and_bilingual_voice(self):
+        with patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}):
+            for command in ('/start', '/help', '/tour', '1', '/cancel_tour'):
+                self.assertTrue(await self.dispatch(command, user=8))
+            for command in ('/list_clients', '/get_client Dispatch Test Client', '/daily_brief',
+                            '今天哪些客户需要跟进', 'Who should I follow up with today?'):
+                self.assertIn('Dispatch Test Client', await self.dispatch(command, user=8))
+            audio = SimpleNamespace(download_to_drive=AsyncMock())
+            with (patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=audio)),
+                  patch('bot.transcribe_voice_file', side_effect=['今天哪些客户需要跟进',
+                                                                 'Who should I follow up with today?'])):
+                for _ in range(2):
+                    self.assertIn('Dispatch Test Client', await self.dispatch(None, user=8, voice=True))
+            self.assertEqual(await self.dispatch('/tour', user=8, chat=80), '')
+
+    async def test_daily_user_can_add_a_client_and_generate_and_cancel_a_draft(self):
+        import bot
+        with (patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}),
+              patch.object(self.crm, 'add_client_from_text', return_value={'name': 'Synthetic Client'}) as add,
+              patch('bot.generate_birthday_email', return_value={'subject': 'Draft subject', 'body': 'Draft body'})):
+            self.assertIn('Client added', await self.dispatch('/add_client name=Synthetic Client', user=8))
+            add.assert_called_once_with('name=Synthetic Client')
+            self.assertIn('Draft subject',
+                          await self.dispatch('/generate_birthday_email Dispatch Test Client', user=8))
+            self.assertIn((8, 70), bot.pending_email_drafts)
+            self.assertIn('No pending email draft', await self.dispatch('/cancel_email'))
+            self.assertIn('Email draft canceled', await self.dispatch('/cancel_email', user=8))
+            self.assertFalse(bot.pending_email_drafts)
+
+    async def test_edited_email_confirmation_preserves_preview_for_new_command(self):
+        import bot
+
+        key = (7, 70)
+        draft = {'subject': 'Synthetic subject', 'body': 'Synthetic body'}
+        client = {'name': 'John Smith', 'email': 'john@example.com'}
+        bot.store_pending_email_draft(key, client, draft)
+
+        with (patch('bot.read_app_env', return_value='production'),
+              patch('bot.send_email') as sender):
+            self.assertIn('To: john@example.com', await self.dispatch('/send_last_email'))
+            before = deepcopy(bot.pending_email_drafts[key])
+            self.assertIn('send_preview', before)
+
+            self.assertEqual(await self.dispatch('/confirm_send_email', edited=True), '')
+            sender.assert_not_called()
+            self.assertEqual(bot.pending_email_drafts[key], before)
+
+            self.assertEqual(await self.dispatch('/confirm_send_email'), 'Email sent successfully.')
+            sender.assert_called_once_with(client['email'], draft['subject'], draft['body'])
+            self.assertNotIn(key, bot.pending_email_drafts)
+
+    async def test_daily_user_cannot_reach_privileged_routes(self):
+        with patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}):
+            for command in ('/diagnose_voice_draft', '/client_import_template', '/import_clients',
+                            '/confirm_import_clients', '/cancel_import_clients',
+                            '/delete_client Dispatch Test Client', '/confirm_delete_client',
+                            '/cancel_delete_client', '/send_last_email', '/confirm_send_email',
+                            'AI: show memory'):
+                with self.subTest(command=command):
+                    self.assertEqual(await self.dispatch(command, user=8), '')
+            audio = SimpleNamespace(download_to_drive=AsyncMock())
+            with (patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=audio)),
+                  patch('bot.transcribe_voice_file', return_value='remove Dispatch Test Client'),
+                  patch('bot.extract_voice_intent_with_openai', return_value={'intent': 'unknown'}),
+                  patch('bot.prepare_delete_client', new_callable=AsyncMock) as prepare):
+                self.assertEqual(await self.dispatch(None, user=8, voice=True), '')
+                prepare.assert_not_awaited()
+
+    async def test_daily_user_cannot_dispatch_legacy_property_or_town_requests(self):
+        requests = (
+            '帮我分析这段房屋信息：Synthetic Test Property',
+            '分析房子 Synthetic Test Property',
+            '看过哪些房子',
+            '比较这些房子',
+            '哪些房子现金流最好',
+            '帮我找房子',
+            '删除房产：Synthetic Test Property',
+            '清空房产',
+            '分析town: Synthetic Test Town, NJ',
+            '分析 town Synthetic Test Town, NJ',
+        )
+        with (patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}),
+              patch('bot.append_property') as append,
+              patch('bot.delete_property') as delete,
+              patch('bot.clear_all_properties') as clear):
+            for request in requests:
+                with self.subTest(entry='text', request=request):
+                    self.assertEqual(await self.dispatch(request, user=8),
+                                     f'我收到了：{request}')
+            for request in ('AI: compare properties', 'AI: rank properties',
+                            'AI: delete Synthetic Test Property', 'AI: analyze Synthetic Test Town'):
+                with self.subTest(entry='AI text', request=request):
+                    self.assertEqual(await self.dispatch(request, user=8), '')
+
+            audio = SimpleNamespace(download_to_drive=AsyncMock())
+            with (patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=audio)),
+                  patch('bot.extract_voice_intent_with_openai', return_value={'intent': 'unknown'}),
+                  patch('bot.extract_voice_client_update_with_openai', return_value=None),
+                  patch('bot.transcribe_voice_file') as transcribe):
+                for request in requests:
+                    with self.subTest(entry='voice', request=request):
+                        transcribe.return_value = request
+                        reply = await self.dispatch(None, user=8, voice=True)
+                        self.assertIn(reply, ('', f'Transcription:\n{request}'))
+
+            append.assert_not_called()
+            delete.assert_not_called()
+            clear.assert_not_called()
+
+    async def test_daily_confirmation_is_bound_to_user_and_chat(self):
+        import bot
+        with (patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8,9',
+                                        'TELEGRAM_ALLOWED_CHAT_IDS': '70,71'}),
+              patch('bot.pending_client_actions', {}),
+              patch.object(ExtBot, 'get_file',
+                           new=AsyncMock(return_value=SimpleNamespace(download_to_drive=AsyncMock()))),
+              patch('bot.transcribe_voice_file', return_value='Update client Dispatch Test Clien, status paused'),
+              patch('bot.extract_voice_intent_with_openai', return_value={
+                  'intent': 'update_client', 'client_name': 'Dispatch Test Clien', 'fields': {'status': 'paused'}}),
+              patch.object(self.crm, 'update_client_from_text',
+                           return_value={'name': 'Dispatch Test Client'}) as update):
+            self.assertIn('No client information has been changed yet',
+                          await self.dispatch(None, user=8, voice=True))
+            self.assertEqual(await self.dispatch('/confirm_client_action', user=10), '')
+            for user, chat in ((9, 70), (8, 71)):
+                self.assertIn('No client update', await self.dispatch('/confirm_client_action', user, chat))
+                self.assertIn('No client update', await self.dispatch('/cancel_client_action', user, chat))
+            update.assert_not_called()
+            self.assertIn('Client updated', await self.dispatch('/confirm_client_action', user=8))
+            update.assert_called_once_with('Dispatch Test Client', 'status=paused')
+            self.assertFalse(bot.pending_client_actions)
+
+    async def test_callback_data_cannot_execute_or_consume_pending_action(self):
+        with patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}):
+            self.assertIn('Update preview',
+                          await self.dispatch('set client Dispatch Test Client status paused', user=8))
+            before = dict(self.handler.pending)
+            self.reply.reset_mock()
+            message = Message(1, datetime(2026, 11, 14, tzinfo=timezone.utc), Chat(70, Chat.PRIVATE),
+                              text='/confirm_client_action')
+            with patch.object(CallbackQuery, 'answer', new_callable=AsyncMock) as answer:
+                for user in (8, 9):
+                    query = CallbackQuery(str(user), User(user, 'Test User', False), 'synthetic-chat',
+                                          message=message, data='confirm')
+                    await self.app.process_update(Update(user, callback_query=query))
+                answer.assert_not_awaited()
+            self.reply.assert_not_awaited()
+            self.assertEqual(self.handler.pending, before)
 
     async def test_both_reported_questions_through_real_dispatch(self):
         for text in ['今天有哪些客户需要跟进？', '今天哪些客户需要跟进']:
@@ -201,7 +351,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
     async def test_voice_query_preserves_tour_and_pending_draft_and_supports_numeric_reply(self):
         import bot
         await self.dispatch('/tour')
-        bot.pending_email_drafts[7] = {'client_name': 'Dispatch Test Client',
+        bot.pending_email_drafts[(7, 70)] = {'client_name': 'Dispatch Test Client',
                                        'draft': {'subject': 'Synthetic', 'body': 'Synthetic draft'}}
         before = dict(bot.pending_email_drafts)
         with (patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=SimpleNamespace(download_to_drive=AsyncMock()))),
@@ -282,7 +432,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                   'intent': 'update_client', 'client_name': 'Dispatch Test Clien', 'fields': {'status': 'paused'}})):
             reply = await self.dispatch(None, voice=True)
             self.assertIn('No client information has been changed yet', reply)
-            self.assertEqual(bot.pending_client_actions[7]['kind'], 'update_client')
+            self.assertEqual(bot.pending_client_actions[(7, 70)]['kind'], 'update_client')
             self.assertIn('Client update canceled', await self.dispatch('/cancel_client_action'))
             self.assertFalse(bot.pending_client_actions)
 
@@ -478,7 +628,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
     async def test_followup_draft_tour_and_priority_do_not_change_existing_flows(self):
         import bot
         model = self.mock_followup_model()
-        bot.pending_email_drafts[7] = {'client_name': 'Existing Birthday Test',
+        bot.pending_email_drafts[(7, 70)] = {'client_name': 'Existing Birthday Test',
                                        'draft': {'subject': 'Birthday', 'body': 'Synthetic birthday draft'}}
         before = dict(bot.pending_email_drafts)
         await self.dispatch('/tour')

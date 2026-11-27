@@ -41,11 +41,11 @@ class BotTourTest(unittest.IsolatedAsyncioTestCase):
     async def test_tour_starts_for_current_user(self):
         update = FakeUpdate("/tour", user_id=7)
         await bot.tour_command(update, None)
-        self.assertIn(7, bot.pending_tours)
+        self.assertIn((7, 7), bot.pending_tours)
         self.assertIn("five things", update.message.replies[0])
 
     async def test_number_reply_is_user_scoped(self):
-        bot.pending_tours.add(7)
+        bot.pending_tours.add((7, 7))
         current_user = FakeUpdate("2", user_id=7)
         other_user = FakeUpdate("2", user_id=8)
 
@@ -54,7 +54,7 @@ class BotTourTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Find and update clients", current_user.message.replies[0])
 
     async def test_invalid_reply_stays_in_tour_without_running_other_actions(self):
-        bot.pending_tours.add(7)
+        bot.pending_tours.add((7, 7))
         update = FakeUpdate("hello", user_id=7)
         with patch("bot.handle_memory_commands") as memory:
             await bot.handle_message(update, None)
@@ -62,17 +62,17 @@ class BotTourTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("number from 1 to 5", update.message.replies[0])
 
     async def test_cancel_only_clears_current_users_tour(self):
-        bot.pending_tours.update({7, 8})
+        bot.pending_tours.update({(7, 7), (8, 8)})
         update = FakeUpdate("/cancel_tour", user_id=7)
         await bot.cancel_tour_command(update, None)
-        self.assertNotIn(7, bot.pending_tours)
-        self.assertIn(8, bot.pending_tours)
+        self.assertNotIn((7, 7), bot.pending_tours)
+        self.assertIn((8, 8), bot.pending_tours)
 
     async def test_tour_commands_are_registered(self):
         app = MagicMock()
         builder = MagicMock()
         builder.token.return_value.build.return_value = app
-        command_handler = MagicMock(side_effect=lambda name, handler: (name, handler))
+        command_handler = MagicMock(side_effect=lambda name, handler, **kwargs: (name, handler))
         with (
             patch("bot.initialize_runtime"),
             patch("bot.TOKEN", "token"),

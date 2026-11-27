@@ -31,7 +31,8 @@ class FakeMessage:
 class FakeUpdate:
     def __init__(self, text="", user_id=123, document=None):
         self.message = FakeMessage(text, document)
-        self.effective_user = types.SimpleNamespace(id=user_id)
+        self.effective_user = types.SimpleNamespace(id=user_id, is_bot=False)
+        self.effective_chat = types.SimpleNamespace(id=user_id)
 
 
 class FakeTelegramFile:
@@ -71,16 +72,16 @@ class BotClientImportTest(unittest.IsolatedAsyncioTestCase):
             await bot.confirm_import_clients_command(confirm_update, None)
 
         crm.add_clients_batch.assert_called_once_with(preview["ready"])
-        self.assertNotIn(123, bot.pending_client_imports)
+        self.assertNotIn((123, 123), bot.pending_client_imports)
         self.assertIn("1 clients added", confirm_update.message.replies[0])
 
     async def test_cancel_removes_pending_import_without_writing(self):
-        bot.pending_client_imports[123] = {"status": "awaiting_upload"}
+        bot.pending_client_imports[(123, 123)] = {"status": "awaiting_upload"}
         update = FakeUpdate("/cancel_import_clients")
         with patch("bot.crm") as crm:
             await bot.cancel_import_clients_command(update, None)
         crm.add_clients_batch.assert_not_called()
-        self.assertNotIn(123, bot.pending_client_imports)
+        self.assertNotIn((123, 123), bot.pending_client_imports)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -57,6 +58,33 @@ def validate_production_memory(path: Path) -> None:
         raise ConfigurationError('Production CRM_MEMORY_PATH must point to existing accessible CRM XML') from None
 
 
+def _resolve_development_memory(raw_path, *, checkout_relative: bool) -> Path:
+    approved = BASE_DIR / 'memory'
+    try:
+        path = Path(raw_path).expanduser() if raw_path else DEV_MEMORY_PATH
+        if checkout_relative:
+            path = BASE_DIR / path
+        resolved = path.resolve()
+        if not raw_path and resolved != path:
+            raise ConfigurationError('Default development CRM path must not use symlinks')
+        if (approved.resolve() != approved or resolved == approved
+                or not resolved.is_relative_to(approved)):
+            raise ConfigurationError('Development CRM_MEMORY_PATH must be inside the checkout memory directory')
+        try:
+            metadata = resolved.stat()
+        except FileNotFoundError:
+            return resolved
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ConfigurationError('Development CRM_MEMORY_PATH must name a regular file')
+        if metadata.st_nlink != 1:
+            raise ConfigurationError('Development CRM_MEMORY_PATH must not use hard links')
+        return resolved
+    except ConfigurationError:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        raise ConfigurationError('Development CRM_MEMORY_PATH is invalid') from None
+
+
 def resolve_memory_path(environ=None, *, explicit_path=None) -> Path:
     env = os.environ if environ is None else environ
     app_env = read_app_env(env)
@@ -72,20 +100,17 @@ def resolve_memory_path(environ=None, *, explicit_path=None) -> Path:
         return resolved
 
     raw_path = explicit_path if explicit_path is not None else configured
+    if app_env == 'development':
+        return _resolve_development_memory(raw_path, checkout_relative=explicit_path is None)
+
     if not raw_path:
-        if app_env == 'testing':
-            return Path(_test_memory_directory().name).resolve() / 'memory.xml'
-        if DEV_MEMORY_PATH.resolve() != DEV_MEMORY_PATH:
-            raise ConfigurationError('Default development CRM path must not use symlinks')
-        if DEV_MEMORY_PATH.is_file() and DEV_MEMORY_PATH.stat().st_nlink != 1:
-            raise ConfigurationError('Default development CRM file must not use hard links')
-        return DEV_MEMORY_PATH
+        return Path(_test_memory_directory().name).resolve() / 'memory.xml'
 
     path = Path(raw_path).expanduser()
     if explicit_path is None:
         path = BASE_DIR / path
     resolved = path.resolve()
-    if app_env == 'testing' and (
+    if (
         not resolved.is_relative_to(Path(tempfile.gettempdir()).resolve())
         or _inside_git_checkout(resolved) or resolved.is_relative_to(BASE_DIR)
     ):
@@ -99,7 +124,10 @@ def parse_ids(value: str, field: str, *, positive: bool = False) -> frozenset[in
     parts = value.split(',')
     if any(not re.fullmatch(r'-?[0-9]+', part.strip()) for part in parts):
         raise ConfigurationError(f'{field} must contain comma-separated numeric IDs')
-    ids = frozenset(int(part.strip()) for part in parts)
+    try:
+        ids = frozenset(int(part.strip()) for part in parts)
+    except ValueError:
+        raise ConfigurationError(f'{field} contains an invalid ID') from None
     if 0 in ids or (positive and any(number < 0 for number in ids)):
         raise ConfigurationError(f'{field} contains an invalid ID')
     return ids
@@ -109,10 +137,11 @@ def parse_ids(value: str, field: str, *, positive: bool = False) -> frozenset[in
 class Settings:
     # repr=False prevents accidental token disclosure in logs or exceptions.
     token: str = field(repr=False)
-    owner_ids: frozenset[int]
-    chat_ids: frozenset[int]
+    owner_ids: frozenset[int] = field(repr=False)
+    chat_ids: frozenset[int] = field(repr=False)
     app_env: str
     crm_memory_path: Path = field(repr=False)
+    allowed_user_ids: frozenset[int] = field(default_factory=frozenset, repr=False)
 
 
 def read_settings(environ=None) -> Settings:
@@ -125,6 +154,9 @@ def read_settings(environ=None) -> Settings:
     chats = parse_ids(env.get('TELEGRAM_ALLOWED_CHAT_IDS', ''), 'TELEGRAM_ALLOWED_CHAT_IDS')
     if not owners or not chats:
         raise ConfigurationError('TELEGRAM_OWNER_IDS and TELEGRAM_ALLOWED_CHAT_IDS are required')
+
+    users = parse_ids(env.get('TELEGRAM_ALLOWED_USER_IDS', ''),
+                      'TELEGRAM_ALLOWED_USER_IDS', positive=True)
 
     smtp_fields = ('EMAIL_HOST', 'EMAIL_PORT', 'EMAIL_USER', 'EMAIL_PASSWORD')
     if any(env.get(key, '').strip() for key in smtp_fields):
@@ -155,7 +187,7 @@ def read_settings(environ=None) -> Settings:
             ZoneInfo(env.get('DAILY_BRIEF_TIMEZONE', 'America/New_York'))
         except (ZoneInfoNotFoundError, ValueError):
             raise ConfigurationError('DAILY_BRIEF_TIMEZONE must be a valid timezone') from None
-    return Settings(token, owners, chats, app_env, resolve_memory_path(env))
+    return Settings(token, owners, chats, app_env, resolve_memory_path(env), users)
 
 
 def load_settings(env_path: Path | str | None = None) -> Settings:

@@ -1,7 +1,7 @@
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 telegram = types.ModuleType("telegram")
@@ -53,9 +53,10 @@ class FakeMessage:
 
 
 class FakeUpdate:
-    def __init__(self, text="", user_id=123, voice=None):
+    def __init__(self, text="", user_id=123, voice=None, chat_id=None):
         self.message = FakeMessage(text, voice)
-        self.effective_user = types.SimpleNamespace(id=user_id)
+        self.effective_user = types.SimpleNamespace(id=user_id, is_bot=False)
+        self.effective_chat = types.SimpleNamespace(id=user_id if chat_id is None else chat_id)
 
 
 class FakeTelegramFile:
@@ -80,6 +81,10 @@ class FakeContext:
 class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         pending_email_drafts.clear()
+        self.enterContext(patch.dict("os.environ", {
+            "TELEGRAM_OWNER_IDS": "456,457", "TELEGRAM_ALLOWED_CHAT_IDS": "456,457",
+            "TELEGRAM_ALLOWED_USER_IDS": "458",
+        }))
 
     async def test_start_explains_agent_capabilities(self):
         update = FakeUpdate("/start")
@@ -127,7 +132,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
         crm.get_client.assert_called_once_with("Grace Hopper")
         generator.assert_called_once_with(client, agent_profile)
         self.assertEqual(
-            pending_email_drafts[456],
+            pending_email_drafts[(456, 456)],
             {"client_name": "Grace Hopper", "draft": draft},
         )
         self.assertEqual(len(update.message.replies), 1)
@@ -144,7 +149,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirm_send_email_is_disabled_in_testing(self):
         update = FakeUpdate("/confirm_send_email", user_id=456)
-        pending_email_drafts[456] = {
+        pending_email_drafts[(456, 456)] = {
             "client_name": "Synthetic Client",
             "draft": {"subject": "Synthetic subject", "body": "Synthetic body"},
         }
@@ -156,13 +161,12 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
             await confirm_send_email_command(update, None)
         crm.get_client.assert_not_called()
         sender.assert_not_called()
-        self.assertIn(456, pending_email_drafts)
+        self.assertIn((456, 456), pending_email_drafts)
         self.assertEqual(update.message.replies, ["Email sending is disabled outside production."])
 
-    @patch("bot.read_app_env", return_value="production")
-    async def test_send_last_email_requires_client_email(self, app_env):
+    async def test_send_last_email_requires_client_email(self):
         update = FakeUpdate("/send_last_email", user_id=456)
-        pending_email_drafts[456] = {
+        pending_email_drafts[(456, 456)] = {
             "client_name": "Grace Hopper",
             "draft": {"subject": "Happy Birthday", "body": "Hi Grace."},
         }
@@ -170,16 +174,16 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
         with patch("bot.crm") as crm, patch("bot.send_email") as sender:
             crm.get_client.return_value = {"name": "Grace Hopper", "email": ""}
 
-            await confirm_send_email_command(update, None)
+            await send_last_email_command(update, None)
 
         crm.get_client.assert_called_once_with("Grace Hopper")
         sender.assert_not_called()
         self.assertEqual(update.message.replies, ["Client does not have an email address."])
-        self.assertIn(456, pending_email_drafts)
+        self.assertIn((456, 456), pending_email_drafts)
 
     async def test_send_last_email_shows_confirmation_preview_without_sending(self):
         update = FakeUpdate("/send_last_email", user_id=456)
-        pending_email_drafts[456] = {
+        pending_email_drafts[(456, 456)] = {
             "client_name": "Grace Hopper",
             "draft": {"subject": "Happy Birthday", "body": "Hi Grace."},
         }
@@ -201,7 +205,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
         sender.assert_not_called()
         generator.assert_not_called()
         openai_client.responses.create.assert_not_called()
-        self.assertIn(456, pending_email_drafts)
+        self.assertIn((456, 456), pending_email_drafts)
         self.assertEqual(len(update.message.replies), 1)
         self.assertIn("To: grace@example.com", update.message.replies[0])
         self.assertIn("Subject: Happy Birthday", update.message.replies[0])
@@ -219,7 +223,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
     @patch("bot.read_app_env", return_value="production")
     async def test_confirm_send_email_sends_and_clears_pending_draft(self, app_env):
         update = FakeUpdate("/confirm_send_email", user_id=456)
-        pending_email_drafts[456] = {
+        pending_email_drafts[(456, 456)] = {
             "client_name": "Grace Hopper",
             "draft": {"subject": "Happy Birthday", "body": "Hi Grace."},
         }
@@ -235,47 +239,111 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
                 "email": "grace@example.com",
             }
 
+            await send_last_email_command(FakeUpdate("/send_last_email", user_id=456), None)
             await confirm_send_email_command(update, None)
+            await confirm_send_email_command(FakeUpdate("/confirm_send_email", user_id=456), None)
 
-        crm.get_client.assert_called_once_with("Grace Hopper")
+        self.assertEqual(crm.get_client.call_count, 2)
         sender.assert_called_once_with("grace@example.com", "Happy Birthday", "Hi Grace.")
         generator.assert_not_called()
         openai_client.responses.create.assert_not_called()
-        self.assertNotIn(456, pending_email_drafts)
+        self.assertNotIn((456, 456), pending_email_drafts)
         self.assertEqual(update.message.replies, ["Email sent successfully."])
 
     @patch("bot.read_app_env", return_value="production")
     async def test_confirm_send_email_keeps_pending_draft_when_send_fails(self, app_env):
         update = FakeUpdate("/confirm_send_email", user_id=456)
-        pending_email_drafts[456] = {
+        pending_email_drafts[(456, 456)] = {
             "client_name": "Grace Hopper",
             "draft": {"subject": "Happy Birthday", "body": "Hi Grace."},
         }
 
-        with patch("bot.crm") as crm, patch("bot.send_email", side_effect=ValueError("SMTP failed")):
+        with patch("bot.crm") as crm, patch("bot.send_email", side_effect=ValueError("SMTP failed")) as sender:
             crm.get_client.return_value = {
                 "name": "Grace Hopper",
                 "email": "grace@example.com",
             }
 
+            await send_last_email_command(FakeUpdate("/send_last_email", user_id=456), None)
+            await confirm_send_email_command(update, None)
             await confirm_send_email_command(update, None)
 
-        self.assertIn(456, pending_email_drafts)
+        sender.assert_called_once()
+        self.assertIn((456, 456), pending_email_drafts)
         self.assertEqual(
             update.message.replies,
-            ["Could not send email. Please try again later."],
+            ["Could not confirm email delivery. Check delivery before requesting a new send preview.",
+             "Run /send_last_email for a fresh send preview first."],
         )
+
+    async def test_email_confirmation_rejects_missing_stale_or_unscoped_preview(self):
+        for case in ("missing", "wrong owner", "wrong chat", "daily user", "expired",
+                     "subject changed", "body changed", "recipient changed", "development"):
+            with (self.subTest(case=case), patch("bot.crm") as crm,
+                  patch("bot.send_email") as sender, patch("bot.monotonic", return_value=100) as clock,
+                  patch("bot.read_app_env", return_value="production") as app_env):
+                client = {"email": "synthetic@example.com"}
+                crm.get_client.return_value = client
+                draft = {"subject": "Synthetic subject", "body": "Synthetic body"}
+                record = {"client_name": "Synthetic Client", "draft": draft}
+                pending_email_drafts.clear()
+                pending_email_drafts[(456, 456)] = record
+                if case != "missing":
+                    await send_last_email_command(FakeUpdate(user_id=456), None)
+                    self.assertIn("send_preview", record)
+                user_id, chat_id = 456, 456
+                if case == "wrong owner":
+                    user_id = 457
+                elif case == "wrong chat":
+                    chat_id = 457
+                elif case == "daily user":
+                    user_id = 458
+                    pending_email_drafts[(user_id, chat_id)] = dict(record)
+                elif case == "expired":
+                    clock.return_value = 400
+                elif case == "subject changed":
+                    draft["subject"] = "Revised subject"
+                elif case == "body changed":
+                    draft["body"] = "Revised body"
+                elif case == "recipient changed":
+                    client["email"] = "changed@example.com"
+                elif case == "development":
+                    app_env.return_value = "development"
+
+                update = FakeUpdate(user_id=user_id, chat_id=chat_id)
+                await confirm_send_email_command(update, None)
+                sender.assert_not_called()
+                if case in ("expired", "subject changed", "body changed", "recipient changed"):
+                    self.assertNotIn("send_preview", record)
+                elif case == "daily user":
+                    self.assertEqual(update.message.replies, [])
+
+    async def test_incomplete_final_preview_does_not_arm_confirmation(self):
+        pending_email_drafts[(456, 456)] = {
+            "client_name": "Synthetic Client",
+            "draft": {"subject": "Synthetic subject", "body": "文" * 4200},
+        }
+        update = FakeUpdate(user_id=456)
+        update.message.reply_text = AsyncMock(side_effect=[None, RuntimeError("Synthetic reply failure")])
+        with (patch("bot.crm") as crm, patch("bot.send_email") as sender,
+              patch("bot.read_app_env", return_value="production")):
+            crm.get_client.return_value = {"email": "synthetic@example.com"}
+            with self.assertRaisesRegex(RuntimeError, "Synthetic reply failure"):
+                await send_last_email_command(update, None)
+            self.assertEqual(update.message.reply_text.await_count, 2)
+            await confirm_send_email_command(FakeUpdate(user_id=456), None)
+            sender.assert_not_called()
 
     async def test_cancel_email_clears_pending_draft(self):
         update = FakeUpdate("/cancel_email", user_id=456)
-        pending_email_drafts[456] = {
+        pending_email_drafts[(456, 456)] = {
             "client_name": "Grace Hopper",
             "draft": {"subject": "Happy Birthday", "body": "Hi Grace."},
         }
 
         await cancel_email_command(update, None)
 
-        self.assertNotIn(456, pending_email_drafts)
+        self.assertNotIn((456, 456), pending_email_drafts)
         self.assertEqual(update.message.replies, ["Email draft canceled."])
 
     async def test_cancel_email_requires_pending_draft(self):
@@ -342,7 +410,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_voice_with_pending_draft_revises_and_updates_cached_draft(self):
-        pending_email_drafts[123] = {
+        pending_email_drafts[(123, 123)] = {
             "subject": "Happy Birthday, Grace",
             "body": "Hi Grace,\n\nHappy birthday.",
         }
@@ -366,13 +434,13 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
             "Make it warmer.",
             agent_profile,
         )
-        self.assertEqual(pending_email_drafts[123], revised)
+        self.assertEqual(pending_email_drafts[(123, 123)], revised)
         self.assertEqual(len(update.message.replies), 1)
         self.assertIn("Updated birthday email draft", update.message.replies[0])
         self.assertIn("Subject: A Warm Birthday Wish", update.message.replies[0])
 
     async def test_voice_with_pending_draft_routes_explicit_list_command_first(self):
-        pending_email_drafts[123] = {
+        pending_email_drafts[(123, 123)] = {
             "subject": "Happy Birthday, Grace",
             "body": "Hi Grace,\n\nHappy birthday.",
         }
@@ -402,7 +470,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
             ["Clients:\n- Grace Hopper | active | 5550100"],
         )
         self.assertEqual(
-            pending_email_drafts[123],
+            pending_email_drafts[(123, 123)],
             {
                 "subject": "Happy Birthday, Grace",
                 "body": "Hi Grace,\n\nHappy birthday.",
@@ -434,7 +502,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
         intent_data = {"intent": "get_client", "client_name": "", "fields": {}}
 
         with (
-            patch("bot.DEBUG", True),
+            patch("bot.DEBUG", True), patch("bot.authorized", return_value=True),
             patch("bot.transcribe_voice_file", return_value="Get client Alex Chen"),
             patch("bot.extract_voice_intent_with_openai", return_value=intent_data),
             patch("bot.extract_voice_client_update_with_openai") as extract_update,
@@ -525,7 +593,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
         update = FakeUpdate()
         intent_data = {"intent": "get_client", "client_name": "Alex Chen", "fields": {}}
 
-        with patch("bot.DEBUG", True), patch("bot.crm") as crm:
+        with patch("bot.DEBUG", True), patch("bot.authorized", return_value=True), patch("bot.crm") as crm:
             crm.get_client.return_value = None
 
             handled = await route_voice_intent(update, intent_data, "Get client Alex Chen")
@@ -542,7 +610,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
         update = FakeUpdate()
         intent_data = {"intent": "get_client", "client_name": "Alex Chan", "fields": {}}
 
-        with patch("bot.DEBUG", True), patch("bot.crm") as crm:
+        with patch("bot.DEBUG", True), patch("bot.authorized", return_value=True), patch("bot.crm") as crm:
             crm.get_client.return_value = None
             crm.suggest_client_name.return_value = "Alex Chen"
 
@@ -618,7 +686,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
         crm.get_client.assert_called_once_with("Grace Hopper")
         generator.assert_called_once_with(client, agent_profile)
         self.assertEqual(
-            pending_email_drafts[789],
+            pending_email_drafts[(789, 789)],
             {"client_name": "Grace Hopper", "draft": draft},
         )
         self.assertIn("Subject: Happy Birthday", update.message.replies[0])

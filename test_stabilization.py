@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from app_config import ConfigurationError, load_settings, read_settings
-from authorization import authorized, owner_only
+from authorization import authorized, crm_user_only, owner_only
 
 ENV = {'TELEGRAM_BOT_TOKEN': '123456:synthetic-token',
        'TELEGRAM_OWNER_IDS': '7', 'TELEGRAM_ALLOWED_CHAT_IDS': '7,-100'}
@@ -33,6 +33,17 @@ class ConfigurationTest(unittest.TestCase):
             with self.assertRaises(ConfigurationError) as caught:
                 read_settings({**ENV, **change})
             self.assertNotIn('private-value', str(caught.exception))
+
+    def test_daily_allowlist_is_optional_validated_and_hidden(self):
+        self.assertFalse(read_settings(ENV).allowed_user_ids)
+        settings = read_settings({**ENV, 'TELEGRAM_ALLOWED_USER_IDS': '87654, 98765'})
+        self.assertEqual(settings.allowed_user_ids, frozenset({87654, 98765}))
+        self.assertNotIn('87654', repr(settings))
+        for raw in ('-8', '0', '8,', 'private-value', '9' * 5000):
+            with self.subTest(length=len(raw)), self.assertRaises(ConfigurationError) as error:
+                read_settings({**ENV, 'TELEGRAM_ALLOWED_USER_IDS': raw})
+            self.assertIn('TELEGRAM_ALLOWED_USER_IDS', str(error.exception))
+            self.assertNotIn('private-value', str(error.exception))
 
     def test_optional_services_and_secret_repr(self):
         settings = read_settings(ENV)
@@ -78,6 +89,34 @@ class AuthorizationTest(unittest.IsolatedAsyncioTestCase):
                     {**ENV, 'TELEGRAM_ALLOWED_CHAT_IDS': ''}):
             with patch.dict(os.environ, env, clear=True):
                 self.assertFalse(authorized(update()))
+
+    async def test_shared_guard_requires_a_human_identity_and_both_allowlists(self):
+        env = {**ENV, 'TELEGRAM_ALLOWED_USER_IDS': '8'}
+        callback = AsyncMock()
+        guarded = crm_user_only(callback)
+        bot_update = update(8)
+        bot_update.effective_user.is_bot = True
+        missing_bot_flag = update(8)
+        del missing_bot_flag.effective_user.is_bot
+
+        with patch.dict(os.environ, env, clear=True):
+            for event in (update(9), update(7, 80), update(8, 80), update('8'),
+                          update(8, True), update(8, '-100'), update(None), update(0),
+                          update(8, 0), SimpleNamespace(), bot_update, missing_bot_flag):
+                await guarded(event, None)
+            callback.assert_not_awaited()
+            for event in (update(), update(8, -100)):
+                await guarded(event, None)
+            self.assertEqual(callback.await_count, 2)
+            self.assertFalse(authorized(update(8)))
+        callback.reset_mock()
+        for invalid in ({'TELEGRAM_OWNER_IDS': ''}, {'TELEGRAM_OWNER_IDS': 'bad'},
+                        {'TELEGRAM_ALLOWED_CHAT_IDS': ''}, {'TELEGRAM_ALLOWED_CHAT_IDS': 'bad'},
+                        {'TELEGRAM_ALLOWED_USER_IDS': 'bad'}):
+            with patch.dict(os.environ, {**env, **invalid}, clear=True):
+                await guarded(update(8), None)
+                await guarded(update(), None)
+        callback.assert_not_awaited()
 
     async def test_every_registered_handler_is_guarded(self):
         import bot

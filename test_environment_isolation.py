@@ -20,6 +20,9 @@ class EnvironmentIsolationTest(unittest.TestCase):
     def setUp(self):
         self.directory = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(self.directory).resolve()
+        self.checkout = self.root / 'checkout'
+        self.dev_dir = self.checkout / 'memory'
+        self.dev_dir.mkdir(parents=True)
 
     def test_default_paths(self):
         self.assertEqual(resolve_memory_path({}), DEV_MEMORY_PATH)
@@ -33,8 +36,9 @@ class EnvironmentIsolationTest(unittest.TestCase):
     def test_development_default_rejects_aliases_to_other_stores(self):
         target = self.root / 'external.xml'
         target.write_text('<memory/>')
-        alias = self.root / 'development.xml'
-        with patch('app_config.DEV_MEMORY_PATH', alias):
+        alias = self.dev_dir / 'development.xml'
+        with (patch('app_config.BASE_DIR', self.checkout),
+              patch('app_config.DEV_MEMORY_PATH', alias)):
             alias.symlink_to(target)
             with self.assertRaisesRegex(ConfigurationError, 'symlinks'):
                 resolve_memory_path({})
@@ -42,6 +46,59 @@ class EnvironmentIsolationTest(unittest.TestCase):
             os.link(target, alias)
             with self.assertRaisesRegex(ConfigurationError, 'hard links'):
                 resolve_memory_path({})
+            with self.assertRaisesRegex(ConfigurationError, 'hard links'):
+                resolve_memory_path({}, explicit_path=alias)
+
+    def test_development_accepts_canonical_paths_in_checkout_memory(self):
+        path = self.dev_dir / 'nested' / 'dev.xml'
+        path.parent.mkdir()
+        path.write_text('<memory/>')
+        alias = self.dev_dir / 'alias.xml'
+        alias.symlink_to(path)
+        with patch('app_config.BASE_DIR', self.checkout):
+            for candidate in (path, 'memory/nested/../alias.xml', 'memory/new.xml'):
+                with self.subTest(candidate=candidate):
+                    expected = self.dev_dir / 'new.xml' if candidate == 'memory/new.xml' else path
+                    self.assertEqual(resolve_memory_path({'CRM_MEMORY_PATH': str(candidate)}), expected)
+            self.assertEqual(resolve_memory_path({}, explicit_path=path), path)
+
+    def test_development_rejects_escapes_before_crm_io(self):
+        production = self.root / 'private-synthetic-production'
+        production.mkdir()
+        store = production / 'crm.xml'
+        store.write_text('<memory/>')
+        (self.dev_dir / 'alias.xml').symlink_to(store)
+        (self.dev_dir / 'external').symlink_to(production, target_is_directory=True)
+        candidates = (store, self.checkout / 'outside.xml', 'memory/../../private-synthetic-production/crm.xml',
+                      'memory/alias.xml', 'memory/external/new.xml')
+        with patch('app_config.BASE_DIR', self.checkout):
+            for candidate in candidates:
+                env = {'APP_ENV': 'development', 'CRM_MEMORY_PATH': str(candidate)}
+                with (self.subTest(candidate=candidate), patch.dict(os.environ, env, clear=True),
+                      patch.object(ClientManager, '_ensure_memory_file') as ensure,
+                      patch.object(Path, 'open') as open_file):
+                    for operation in (ClientManager, load_memory, lambda: append_fact('Synthetic fact')):
+                        with self.assertRaisesRegex(ConfigurationError, '^Development CRM_MEMORY_PATH must be inside the checkout memory directory$'):
+                            operation()
+                    ensure.assert_not_called()
+                    open_file.assert_not_called()
+            with self.assertRaises(ConfigurationError):
+                resolve_memory_path({}, explicit_path=store)
+        self.assertEqual(store.read_text(), '<memory/>')
+        self.assertFalse((production / 'new.xml').exists())
+
+    def test_development_rejects_symlinked_approved_directory_and_invalid_files(self):
+        external = self.root / 'external'
+        external.mkdir()
+        with patch('app_config.BASE_DIR', self.checkout):
+            for candidate in ('memory', 'memory/invalid\x00.xml'):
+                with self.subTest(candidate=candidate), self.assertRaises(ConfigurationError):
+                    resolve_memory_path({'CRM_MEMORY_PATH': candidate})
+            self.dev_dir.rmdir()
+            self.dev_dir.symlink_to(external, target_is_directory=True)
+            with self.assertRaises(ConfigurationError):
+                resolve_memory_path({'CRM_MEMORY_PATH': 'memory/new.xml'})
+        self.assertFalse((external / 'new.xml').exists())
 
     def test_invalid_environment(self):
         for value in ('', 'staging', 'Production'):
@@ -138,9 +195,10 @@ class EnvironmentIsolationTest(unittest.TestCase):
     def test_both_components_share_only_the_selected_environment_store(self):
         prod = self.root / 'prod.xml'
         prod.write_text('<memory/>')
-        paths = {'development': self.root / 'dev.xml', 'testing': self.root / 'test.xml', 'production': prod}
+        paths = {'development': self.dev_dir / 'dev.xml', 'testing': self.root / 'test.xml', 'production': prod}
         for mode, path in paths.items():
-            with patch.dict(os.environ, {'APP_ENV': mode, 'CRM_MEMORY_PATH': str(path)}, clear=True):
+            with (patch('app_config.BASE_DIR', self.checkout),
+                  patch.dict(os.environ, {'APP_ENV': mode, 'CRM_MEMORY_PATH': str(path)}, clear=True)):
                 manager = ClientManager()
                 self.assertEqual(Path(manager.xml_path), path)
                 self.assertEqual(manager.list_clients(), [])

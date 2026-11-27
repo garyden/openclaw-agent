@@ -21,11 +21,11 @@ TOUR_TOPICS = {
             '“Get client Mary Lee”\n'
             '“Update client Mary Lee, status touring”\n\n'
             "Close voice matches require confirmation before an update, and "
-            "client deletion always requires confirmation."
+            "client deletion is Owner-only and always requires confirmation."
         ),
     },
     "3": {
-        "title": "Import clients from Excel",
+        "title": "Import clients from Excel (Owner only)",
         "body": (
             "1. Use /client_import_template to download the spreadsheet.\n"
             "2. Fill in the Clients sheet.\n"
@@ -48,8 +48,9 @@ TOUR_TOPICS = {
         "body": (
             "After creating a draft, send a voice message such as:\n"
             '“Make it warmer and shorter.”\n\n'
-            "Then use /send_last_email to preview the recipient and final draft.\n"
-            "Only /confirm_send_email sends it; /cancel_email cancels it."
+            "Owners can use /send_last_email to preview the recipient and final draft.\n"
+            "Only /confirm_send_email delivers it, and only an Owner can use it.\n"
+            "Use /cancel_email to discard your draft."
         ),
     },
 }
@@ -61,7 +62,7 @@ def format_tour_menu(agent_name: str = "") -> str:
         f"{greeting} Here are five things I can help you with:\n\n"
         "1. Daily priorities\n"
         "2. Find and update clients\n"
-        "3. Import clients from Excel\n"
+        "3. Import clients from Excel (Owner only)\n"
         "4. Draft birthday emails\n"
         "5. Revise and send drafts\n\n"
         "Reply with a number from 1 to 5.\n"
