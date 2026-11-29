@@ -9,14 +9,14 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from telegram import CallbackQuery, Chat, Message, MessageEntity, Update, User, Voice
-from telegram.ext import Application, ApplicationBuilder, ExtBot
+from telegram.ext import Application, ApplicationBuilder, CommandHandler, ExtBot, filters
 
 from client_manager import ClientManager
 from natural_crm import NaturalCRM, parse_request, draft_name_matches
 from voice_draft_diagnostics import VoiceDraftDiagnostics, analyze_synthetic_transcript
 
 TODAY = date(2026, 11, 14)
-ENV = {'TELEGRAM_OWNER_IDS': '7', 'TELEGRAM_ALLOWED_CHAT_IDS': '70'}
+ENV = {'APP_ENV': 'testing', 'TELEGRAM_OWNER_IDS': '7', 'TELEGRAM_ALLOWED_CHAT_IDS': '70'}
 OVERDUE_VARIANTS = ['哪些客户过期了', '哪些客户已经过期', '哪些客户逾期了',
                     '哪些客户需要补跟进', '哪些客户错过了跟进日期',
                     '哪些客戶已經過期', '哪些客戶需要補跟進', '哪些客戶錯過了跟進日期']
@@ -147,6 +147,192 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.dispatch('/confirm_send_email'), 'Email sent successfully.')
             sender.assert_called_once_with(client['email'], draft['subject'], draft['body'])
             self.assertNotIn(key, bot.pending_email_drafts)
+
+    async def test_edited_crm_confirmations_preserve_pending_state_and_xml(self):
+        import bot
+
+        cases = (
+            ('confirm_client_action', bot.confirm_client_action_command, 'pending_client_actions', 8,
+             {'kind': 'update_client', 'client_name': 'Synthetic Client', 'fields_text': 'status=paused'},
+             'Client updated from voice', ['paused']),
+            ('confirm_delete_client', bot.confirm_delete_client_command, 'pending_client_actions', 7,
+             {'kind': 'delete_client', 'client_name': 'Synthetic Client'},
+             'Client deleted', []),
+            ('confirm_import_clients', bot.confirm_import_clients_command, 'pending_client_imports', 7,
+             {'status': 'ready_for_confirmation', 'preview': {'ready': [{'name': 'Synthetic Import'}]}},
+             'Client import complete', ['active', 'new_lead']),
+        )
+        for command, callback, state_name, user, record, success, statuses in cases:
+            with self.subTest(command=command):
+                path = self.path.with_name(f'{command}.xml')
+                crm = ClientManager(path)
+                crm.add_client('Synthetic Client', status='active')
+                before_xml = path.read_bytes()
+                key = (user, 70)
+                pending = {key: record}
+                before_pending = deepcopy(pending)
+                text = f'/{command}'
+                with (patch.object(bot, state_name, pending),
+                      patch.object(bot, 'crm', crm),
+                      patch.object(crm, '_save_tree', wraps=crm._save_tree) as save,
+                      patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8',
+                                                'TELEGRAM_ALLOWED_CHAT_IDS': '70,71'})):
+                    self.assertEqual(await self.dispatch(text, user=user, edited=True), '')
+                    # Bypass Telegram dispatch to verify the handler returns before state lookup.
+                    with patch('bot.pending_key', side_effect=AssertionError('Pending lookup')) as lookup:
+                        await callback(Update(999, edited_message=Message(
+                            999, datetime(2026, 11, 14, tzinfo=timezone.utc), Chat(70, Chat.PRIVATE),
+                            from_user=User(user, 'Synthetic User', False), text=text,
+                        )), None)
+                        lookup.assert_not_called()
+                    self.assertEqual(await self.dispatch(text, user=9), '')
+                    self.assertIn('waiting for confirmation', await self.dispatch(text, user=user, chat=71))
+                    self.assertEqual(pending, before_pending)
+                    self.assertEqual(path.read_bytes(), before_xml)
+                    save.assert_not_called()
+
+                    self.assertIn(success, await self.dispatch(text, user=user))
+                    self.assertEqual([client['status'] for client in crm.list_clients()], statuses)
+                    self.assertEqual(pending, {})
+                    after_xml = path.read_bytes()
+                    self.assertNotEqual(before_xml, after_xml)
+                    self.assertIn('waiting for confirmation', await self.dispatch(text, user=user))
+                    self.assertEqual(path.read_bytes(), after_xml)
+                    save.assert_called_once()
+
+    async def test_edited_cancellations_preserve_pending_state_and_xml(self):
+        import bot
+
+        cases = (
+            ('cancel_client_action', 'pending_client_actions', 8,
+             {'kind': 'update_client'}, 'Client update canceled', 'No client update'),
+            ('cancel_delete_client', 'pending_client_actions', 7,
+             {'kind': 'delete_client'}, 'Client deletion canceled', 'No client deletion'),
+            ('cancel_import_clients', 'pending_client_imports', 7,
+             {'status': 'ready_for_confirmation'}, 'Client import canceled', 'no pending client import'),
+            ('cancel_email', 'pending_email_drafts', 8,
+             {'draft': {'subject': 'Synthetic'}, 'send_preview': ('synthetic preview', 400)},
+             'Email draft canceled', 'No pending email draft'),
+            ('cancel_tour', 'pending_tours', 8, None, 'Tour finished', 'No guided tour'),
+        )
+        for command, state_name, user, record, success, absent in cases:
+            with self.subTest(command=command):
+                key = (user, 70)
+                pending = {key} if state_name == 'pending_tours' else {key: record}
+                before = deepcopy(pending)
+                text = f'/{command}'
+                with (patch.object(bot, state_name, pending),
+                      patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8',
+                                                'TELEGRAM_ALLOWED_CHAT_IDS': '70,71'})):
+                    self.assertEqual(await self.dispatch(text, user=user, edited=True), '')
+                    edited = Update(999, edited_message=Message(
+                        999, datetime(2026, 11, 14, tzinfo=timezone.utc), Chat(70, Chat.PRIVATE),
+                        from_user=User(user, 'Synthetic User', False), text=text,
+                    ))
+                    callback = getattr(bot, f'{command}_command')
+                    with patch('bot.pending_key', side_effect=AssertionError('Pending lookup')) as lookup:
+                        await callback(edited, None)
+                        lookup.assert_not_called()
+                    self.assertEqual(await self.dispatch(text, user=9), '')
+                    self.assertIn(absent, await self.dispatch(text, user=user, chat=71))
+                    self.assertEqual(pending, before)
+                    self.assertEqual(self.path.read_bytes(), self.before)
+
+                    self.assertIn(success, await self.dispatch(text, user=user))
+                    self.assertFalse(pending)
+                    self.assertIn(absent, await self.dispatch(text, user=user))
+                    self.assertFalse(pending)
+                    self.assertEqual(self.path.read_bytes(), self.before)
+
+    async def test_edited_commands_cannot_start_or_replace_business_actions(self):
+        import bot
+
+        cases = (
+            ('/import_clients', 7, 'Please upload'),
+            ('/tour', 8, 'five things'),
+            ('/add_client name=Synthetic Client', 8, 'Client added'),
+            ('/delete_client John Smith', 7, '/confirm_delete_client'),
+            ('/generate_birthday_email John Smith', 8, 'New subject'),
+            ('/send_last_email', 7, 'To: john@example.com'),
+            ('/diagnose_voice_draft', 7, 'Synthetic voice diagnostic armed'),
+        )
+        for text, user, success in cases:
+            with self.subTest(text=text):
+                key = (user, 70)
+                imports = {key: {'status': 'ready_for_confirmation', 'preview': {'ready': []}}}
+                actions = {key: {'kind': 'update_client', 'client_name': 'John Smith'}}
+                drafts = {key: {'client_name': 'John Smith', 'draft': {'subject': 'Old', 'body': 'Old body'},
+                                'send_preview': (('john@example.com', 'Old', 'Old body'), 400)}}
+                tours = set()
+                state = (imports, actions, drafts, tours)
+                before = deepcopy(state)
+                command = text.split()[0][1:]
+                callback = getattr(bot, f'{command}_command')
+                edited = Update(999, edited_message=Message(
+                    999, datetime(2026, 11, 14, tzinfo=timezone.utc), Chat(70, Chat.PRIVATE),
+                    from_user=User(user, 'Synthetic User', False), text=text,
+                ))
+                with (patch.object(bot, 'pending_client_imports', imports),
+                      patch.object(bot, 'pending_client_actions', actions),
+                      patch.object(bot, 'pending_email_drafts', drafts),
+                      patch.object(bot, 'pending_tours', tours),
+                      patch.object(self.crm, 'add_client_from_text',
+                                   return_value={'name': 'Synthetic Client'}) as add,
+                      patch.object(self.crm, 'get_client', wraps=self.crm.get_client) as get,
+                      patch.object(self.crm, 'list_clients', wraps=self.crm.list_clients) as clients,
+                      patch.object(self.probe, 'arm', wraps=self.probe.arm) as arm,
+                      patch.object(bot, 'generate_birthday_email',
+                                   return_value={'subject': 'New subject', 'body': 'New body'}) as generate,
+                      patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8',
+                                                'CRM_DRAFT_DIAGNOSTICS_ENABLED': 'true',
+                                                'CRM_DRAFT_DIAGNOSTICS_DEVELOPER_ID': '7'})):
+                    self.assertEqual(await self.dispatch(text, user=user, edited=True), '')
+                    with patch('bot.pending_key', side_effect=AssertionError('Pending lookup')) as lookup:
+                        await callback(edited, None)
+                        lookup.assert_not_called()
+                    self.assertEqual(await self.dispatch(text, user=9), '')
+                    self.assertEqual(await self.dispatch(text, user=user, chat=71), '')
+                    self.assertEqual(state, before)
+                    self.assertEqual(self.path.read_bytes(), self.before)
+                    for operation in (add, get, clients, arm, generate):
+                        operation.assert_not_called()
+
+                    self.assertIn(success, await self.dispatch(text, user=user))
+                    if command == 'import_clients':
+                        self.assertEqual(imports[key], {'status': 'awaiting_upload'})
+
+    async def test_mutating_commands_are_registered_for_new_messages(self):
+        read_only = {'start', 'help', 'list_clients', 'get_client', 'daily_brief', 'client_import_template'}
+        for handler in self.app.handlers[0]:
+            if isinstance(handler, CommandHandler) and handler.commands - read_only:
+                with self.subTest(commands=handler.commands):
+                    self.assertIs(handler.filters, filters.UpdateType.MESSAGE)
+
+    async def test_natural_cancellation_still_requires_new_text(self):
+        self.assertIn('Update preview',
+                      await self.dispatch('set client Dispatch Test Client status paused'))
+        before = deepcopy(self.handler.pending)
+        self.assertEqual(await self.dispatch('cancel', edited=True), '')
+        self.assertEqual(self.handler.pending, before)
+        self.assertIn('Canceled', await self.dispatch('取消'))
+        self.assertFalse(self.handler.pending)
+
+    async def test_natural_confirmation_still_requires_new_text(self):
+        path = self.path.with_name('natural-confirmation.xml')
+        crm = ClientManager(path)
+        crm.add_client('Synthetic Client', status='active')
+        before_xml = path.read_bytes()
+        with (patch('bot.crm', crm),
+              patch.object(crm, '_save_tree', wraps=crm._save_tree) as save):
+            self.assertIn('Update preview', await self.dispatch('set client Synthetic Client status paused'))
+            before_pending = deepcopy(self.handler.pending)
+            self.assertEqual(await self.dispatch('confirm', edited=True), '')
+            self.assertEqual(self.handler.pending, before_pending)
+            self.assertEqual(path.read_bytes(), before_xml)
+            save.assert_not_called()
+            self.assertIn('Update saved', await self.dispatch('confirm'))
+            self.assertEqual(crm.get_client('Synthetic Client')['status'], 'paused')
+            save.assert_called_once()
 
     async def test_daily_user_cannot_reach_privileged_routes(self):
         with patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}):

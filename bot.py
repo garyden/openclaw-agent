@@ -266,6 +266,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def tour_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:
+        return
     key = pending_key(update)
     if key is None:
         await update.message.reply_text("Could not identify the current Telegram user.")
@@ -277,6 +279,8 @@ async def tour_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cancel_tour_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:
+        return
     key = pending_key(update)
     if key is None or key not in pending_tours:
         await update.message.reply_text("No guided tour is currently active.")
@@ -311,6 +315,8 @@ async def handle_tour_reply(update: Update, user_text: str) -> bool:
 
 
 async def add_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:
+        return
     text = update.message.text or ""
     parts = text.split(maxsplit=1)
 
@@ -347,6 +353,8 @@ async def client_import_template_command(update: Update, context: ContextTypes.D
 
 
 async def import_clients_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:
+        return
     key = pending_key(update)
     if key is None:
         await update.message.reply_text("Could not identify the current Telegram user.")
@@ -396,6 +404,8 @@ async def handle_client_import_document(update: Update, context: ContextTypes.DE
 
 
 async def confirm_import_clients_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:
+        return
     key = pending_key(update)
     record = pending_client_imports.get(key) if key is not None else None
     if not record or record.get("status") != "ready_for_confirmation":
@@ -426,6 +436,8 @@ async def confirm_import_clients_command(update: Update, context: ContextTypes.D
 
 
 async def cancel_import_clients_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:
+        return
     key = pending_key(update)
     if key is None or key not in pending_client_imports:
         await update.message.reply_text("There is no pending client import.")
@@ -642,6 +654,8 @@ async def get_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def generate_birthday_email_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:
+        return
     text = update.message.text or ""
     parts = text.split(maxsplit=1)
 
@@ -669,7 +683,7 @@ def email_send_content(record: dict, draft: dict) -> tuple[str, str, str]:
 
 
 async def send_last_email_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not authorized(update):
+    if update.message is None or not authorized(update):
         return
     key = pending_key(update)
     pending_record = pending_email_drafts.get(key) if key is not None else None
@@ -734,6 +748,8 @@ async def confirm_send_email_command(update: Update, context: ContextTypes.DEFAU
 
 
 async def cancel_email_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:
+        return
     key = pending_key(update)
     if key is None or key not in pending_email_drafts:
         await update.message.reply_text("No pending email draft.")
@@ -839,6 +855,8 @@ def format_delete_client_preview(client: dict, heard_name: str = "") -> str:
 
 
 async def delete_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:
+        return
     text = update.message.text or ""
     parts = text.split(maxsplit=1)
     if len(parts) < 2:
@@ -875,6 +893,8 @@ async def prepare_delete_client(update: Update, client_name: str) -> bool:
 async def confirm_delete_client_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
+    if update.message is None:
+        return
     key = pending_key(update)
     action = pending_client_actions.get(key) if key is not None else None
     if not action or action.get("kind") != "delete_client":
@@ -892,6 +912,8 @@ async def confirm_delete_client_command(
 
 
 async def cancel_delete_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:
+        return
     key = pending_key(update)
     action = pending_client_actions.get(key) if key is not None else None
     if not action or action.get("kind") != "delete_client":
@@ -1190,6 +1212,8 @@ async def route_voice_intent(
 async def confirm_client_action_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
+    if update.message is None:
+        return
     key = pending_key(update)
     action = pending_client_actions.get(key) if key is not None else None
     if not action or action.get("kind") != "update_client":
@@ -1213,6 +1237,8 @@ async def confirm_client_action_command(
 async def cancel_client_action_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
+    if update.message is None:
+        return
     key = pending_key(update)
     action = pending_client_actions.get(key) if key is not None else None
     if not action or action.get("kind") != "update_client":
@@ -1445,6 +1471,8 @@ def normalize_voice_date(value: str) -> str:
 
 
 async def diagnose_voice_draft_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:
+        return
     if voice_draft_diagnostics.arm(update):
         await update.message.reply_text(
             'Synthetic voice diagnostic armed for 2 minutes and one voice message. '
@@ -1854,32 +1882,92 @@ def main():
         app = builder.build()
         app.add_error_handler(handle_application_error)
 
-        app.add_handler(CommandHandler("diagnose_voice_draft", owner_only(diagnose_voice_draft_command, command_name="diagnose_voice_draft")))
+        app.add_handler(CommandHandler(
+            "diagnose_voice_draft",
+            owner_only(diagnose_voice_draft_command, command_name="diagnose_voice_draft"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
         app.add_handler(CommandHandler("start", crm_user_only(start, command_name="start")))
         app.add_handler(CommandHandler("help", crm_user_only(help_command, command_name="help")))
-        app.add_handler(CommandHandler("tour", crm_user_only(tour_command, command_name="tour")))
-        app.add_handler(CommandHandler("cancel_tour", crm_user_only(cancel_tour_command, command_name="cancel_tour")))
-        app.add_handler(CommandHandler("add_client", crm_user_only(add_client_command, command_name="add_client")))
+        app.add_handler(CommandHandler(
+            "tour",
+            crm_user_only(tour_command, command_name="tour"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
+        app.add_handler(CommandHandler(
+            "cancel_tour",
+            crm_user_only(cancel_tour_command, command_name="cancel_tour"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
+        app.add_handler(CommandHandler(
+            "add_client",
+            crm_user_only(add_client_command, command_name="add_client"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
         app.add_handler(CommandHandler("list_clients", crm_user_only(list_clients_command, command_name="list_clients")))
         app.add_handler(CommandHandler("client_import_template", owner_only(client_import_template_command, command_name="client_import_template")))
-        app.add_handler(CommandHandler("import_clients", owner_only(import_clients_command, command_name="import_clients")))
-        app.add_handler(CommandHandler("confirm_import_clients", owner_only(confirm_import_clients_command, command_name="confirm_import_clients")))
-        app.add_handler(CommandHandler("cancel_import_clients", owner_only(cancel_import_clients_command, command_name="cancel_import_clients")))
+        app.add_handler(CommandHandler(
+            "import_clients",
+            owner_only(import_clients_command, command_name="import_clients"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
+        app.add_handler(CommandHandler(
+            "confirm_import_clients",
+            owner_only(confirm_import_clients_command, command_name="confirm_import_clients"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
+        app.add_handler(CommandHandler(
+            "cancel_import_clients",
+            owner_only(cancel_import_clients_command, command_name="cancel_import_clients"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
         app.add_handler(CommandHandler("daily_brief", crm_user_only(daily_brief_command, command_name="daily_brief")))
         app.add_handler(CommandHandler("get_client", crm_user_only(get_client_command, command_name="get_client")))
-        app.add_handler(CommandHandler("delete_client", owner_only(delete_client_command, command_name="delete_client")))
-        app.add_handler(CommandHandler("confirm_delete_client", owner_only(confirm_delete_client_command, command_name="confirm_delete_client")))
-        app.add_handler(CommandHandler("cancel_delete_client", owner_only(cancel_delete_client_command, command_name="cancel_delete_client")))
-        app.add_handler(CommandHandler("confirm_client_action", crm_user_only(confirm_client_action_command, command_name="confirm_client_action")))
-        app.add_handler(CommandHandler("cancel_client_action", crm_user_only(cancel_client_action_command, command_name="cancel_client_action")))
-        app.add_handler(CommandHandler("generate_birthday_email", crm_user_only(generate_birthday_email_command, command_name="generate_birthday_email")))
-        app.add_handler(CommandHandler("send_last_email", owner_only(send_last_email_command, command_name="send_last_email")))
+        app.add_handler(CommandHandler(
+            "delete_client",
+            owner_only(delete_client_command, command_name="delete_client"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
+        app.add_handler(CommandHandler(
+            "confirm_delete_client",
+            owner_only(confirm_delete_client_command, command_name="confirm_delete_client"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
+        app.add_handler(CommandHandler(
+            "cancel_delete_client",
+            owner_only(cancel_delete_client_command, command_name="cancel_delete_client"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
+        app.add_handler(CommandHandler(
+            "confirm_client_action",
+            crm_user_only(confirm_client_action_command, command_name="confirm_client_action"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
+        app.add_handler(CommandHandler(
+            "cancel_client_action",
+            crm_user_only(cancel_client_action_command, command_name="cancel_client_action"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
+        app.add_handler(CommandHandler(
+            "generate_birthday_email",
+            crm_user_only(generate_birthday_email_command, command_name="generate_birthday_email"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
+        app.add_handler(CommandHandler(
+            "send_last_email",
+            owner_only(send_last_email_command, command_name="send_last_email"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
         app.add_handler(CommandHandler(
             "confirm_send_email",
             owner_only(confirm_send_email_command, command_name="confirm_send_email"),
             filters=filters.UpdateType.MESSAGE,
         ))
-        app.add_handler(CommandHandler("cancel_email", crm_user_only(cancel_email_command, command_name="cancel_email")))
+        app.add_handler(CommandHandler(
+            "cancel_email",
+            crm_user_only(cancel_email_command, command_name="cancel_email"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
         app.add_handler(MessageHandler(filters.VOICE, crm_user_only(handle_voice_message)))
         app.add_handler(MessageHandler(filters.Document.ALL, owner_only(handle_client_import_document)))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, crm_user_only(handle_message)))
