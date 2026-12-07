@@ -349,14 +349,14 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                   patch('bot.extract_voice_intent_with_openai', return_value={'intent': 'unknown'}),
                   patch('bot.prepare_delete_client', new_callable=AsyncMock) as prepare):
                 self.assertEqual(await self.dispatch(None, user=8, voice=True),
-                                 '只有所有者可以删除客户。 / Only the Owner can delete clients.')
+                                 '您没有删除客户的权限。 / You don\'t have permission to delete clients.')
                 prepare.assert_not_awaited()
 
     async def test_client_deletion_denial_only_replies_to_authorized_crm_users(self):
         import bot
 
         commands = ('/delete_client John Smith', '/confirm_delete_client', '/cancel_delete_client')
-        denial = '只有所有者可以删除客户。 / Only the Owner can delete clients.'
+        denial = '您没有删除客户的权限。 / You don\'t have permission to delete clients.'
         with (patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}),
               patch('bot.pending_client_actions') as pending,
               patch.object(self.crm, 'get_client') as get,
@@ -373,7 +373,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
             clients.assert_not_called()
 
     async def test_chinese_voice_deletion_preview_and_denial(self):
-        denial = '只有所有者可以删除客户。 / Only the Owner can delete clients.'
+        denial = '您没有删除客户的权限。 / You don\'t have permission to delete clients.'
         phrases = ('请去掉客户 John Smith', '请去掉 John Smith 这个客户', '请移除客户 John Smith')
         audio = SimpleNamespace(download_to_drive=AsyncMock())
         with (patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}),
@@ -393,7 +393,8 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                     get.assert_not_called()
                     clients.assert_not_called()
 
-            extract.return_value = {'intent': 'delete_client', 'client_name': 'John Smith'}
+            extract.return_value = {'intent': 'delete_client', 'client_name': 'John Smith',
+                                    'capability': 'client.delete'}
             self.assertEqual(await self.dispatch(None, user=8, voice=True), denial)
             extract.return_value = {'intent': 'unknown'}
             for phrase in ('请去掉客户备注', '请移除 John Smith', '请移除客户 John Smith and John Lee'):
@@ -410,6 +411,75 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
             transcribe.return_value = phrases[0]
             self.assertIn('/confirm_delete_client', await self.dispatch(None, voice=True))
             self.assertEqual(pending[(7, 70)], {'kind': 'delete_client', 'client_name': 'John Smith'})
+
+    async def test_delegated_deletion_is_scoped_revocable_and_preserves_owner_only_routes(self):
+        import bot
+
+        path = self.path.with_name('delegated-deletion.xml')
+        crm = ClientManager(path)
+        crm.add_client('Synthetic Client')
+        before = path.read_bytes()
+        denial = "您没有删除客户的权限。 / You don't have permission to delete clients."
+        with (patch('bot.crm', crm), patch('bot.pending_client_actions', {}) as pending,
+              patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8',
+                                        'TELEGRAM_CLIENT_DELETE_USER_IDS': '8',
+                                        'TELEGRAM_ALLOWED_CHAT_IDS': '70,71'}),
+              patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=SimpleNamespace(
+                  download_to_drive=AsyncMock()))),
+              patch('bot.transcribe_voice_file', return_value='请去掉客户 Synthetic Client'),
+              patch('bot.extract_voice_intent_with_openai',
+                    return_value={'intent': 'unknown', 'capability': 'client.delete'})):
+            for command in ('/diagnose_voice_draft', '/client_import_template', '/import_clients',
+                            '/confirm_import_clients', '/cancel_import_clients',
+                            '/send_last_email', '/confirm_send_email', 'AI: show memory'):
+                self.assertEqual(await self.dispatch(command, user=8), '')
+            for request in ('分析房子 Synthetic Property', '分析 town Synthetic Town, NJ'):
+                self.assertEqual(await self.dispatch(request, user=8), f'我收到了：{request}')
+
+            self.assertIn('/confirm_delete_client', await self.dispatch(None, user=8, voice=True))
+            preview = deepcopy(pending)
+            self.assertIn('No client deletion', await self.dispatch('/confirm_delete_client', user=7))
+            self.assertIn('No client deletion', await self.dispatch('/confirm_delete_client', user=8, chat=71))
+            for command in ('/delete_client Synthetic Client', '/confirm_delete_client', '/cancel_delete_client'):
+                self.assertEqual(await self.dispatch(command, user=8, edited=True), '')
+            with (patch.dict('os.environ', {'TELEGRAM_CLIENT_DELETE_USER_IDS': ''}),
+                  patch.object(crm, 'get_client') as get,
+                  patch.object(crm, 'delete_client') as delete):
+                for command in ('/confirm_delete_client', '/cancel_delete_client'):
+                    self.assertEqual(await self.dispatch(command, user=8), denial)
+                get.assert_not_called()
+                delete.assert_not_called()
+            self.assertEqual(pending, preview)
+            self.assertEqual(path.read_bytes(), before)
+
+            self.assertIn('Client deletion canceled', await self.dispatch('/cancel_delete_client', user=8))
+            self.assertEqual(path.read_bytes(), before)
+            self.assertIn('/confirm_delete_client',
+                          await self.dispatch('/delete_client Synthetic Client', user=8))
+            self.assertIn('Client deleted', await self.dispatch('/confirm_delete_client', user=8))
+            self.assertEqual(crm.list_clients(), [])
+            self.assertIn('No client deletion', await self.dispatch('/confirm_delete_client', user=8))
+
+    async def test_direct_deletion_handlers_enforce_production_gate_before_state_access(self):
+        import bot
+
+        message = Message(1, datetime(2026, 11, 14, tzinfo=timezone.utc), Chat(70, Chat.PRIVATE),
+                          from_user=User(8, 'Synthetic User', False))
+        update = Update(1, message=message)
+        denial = "您没有删除客户的权限。 / You don't have permission to delete clients."
+        with (patch.dict('os.environ', {'APP_ENV': 'testing', 'TELEGRAM_ALLOWED_USER_IDS': '8',
+                                        'TELEGRAM_CLIENT_DELETE_USER_IDS': '8'}),
+              patch('authorization._startup_app_env', 'production'),
+              patch('bot.pending_key') as key,
+              patch.object(self.crm, 'get_client') as get,
+              patch.object(self.crm, 'list_clients') as clients):
+            await bot.prepare_delete_client(update, 'Synthetic Client')
+            await bot.confirm_delete_client_command(update, None)
+            await bot.cancel_delete_client_command(update, None)
+            self.assertEqual([call.args[0] for call in self.reply.await_args_list], [denial] * 3)
+            key.assert_not_called()
+            get.assert_not_called()
+            clients.assert_not_called()
 
     async def test_deletion_denial_reply_failure_is_sanitized(self):
         with (patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}),

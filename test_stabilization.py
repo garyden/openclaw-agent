@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from app_config import ConfigurationError, load_settings, read_settings
-from authorization import authorized, crm_user_only, owner_only
+from authorization import authorized, crm_user_only, has_capability, owner_only, set_authorization_environment
 
 ENV = {'TELEGRAM_BOT_TOKEN': '123456:synthetic-token',
        'TELEGRAM_OWNER_IDS': '7', 'TELEGRAM_ALLOWED_CHAT_IDS': '7,-100'}
@@ -45,6 +45,25 @@ class ConfigurationTest(unittest.TestCase):
             self.assertIn('TELEGRAM_ALLOWED_USER_IDS', str(error.exception))
             self.assertNotIn('private-value', str(error.exception))
 
+    def test_deletion_grant_configuration_is_optional_scoped_and_sanitized(self):
+        field = 'TELEGRAM_CLIENT_DELETE_USER_IDS'
+        env = {**ENV, 'TELEGRAM_ALLOWED_USER_IDS': '87654,98765'}
+        self.assertFalse(read_settings(env).client_delete_user_ids)
+        self.assertFalse(read_settings({**env, field: ' '}).client_delete_user_ids)
+        settings = read_settings({**env, field: '87654, 98765'})
+        self.assertEqual(settings.client_delete_user_ids, frozenset({87654, 98765}))
+        self.assertNotIn('87654', repr(settings))
+        for raw in ('private-value', '87654,', '-87654', '0', '12345', '7'):
+            with self.subTest(raw=raw), self.assertRaises(ConfigurationError) as caught:
+                read_settings({**env, field: raw})
+            self.assertIn(field, str(caught.exception))
+            self.assertNotIn(raw, str(caught.exception))
+        with patch('app_config.resolve_memory_path') as resolve:
+            with self.assertRaisesRegex(ConfigurationError, 'must be empty in production'):
+                read_settings({**env, 'APP_ENV': 'production', field: '87654'})
+            resolve.assert_not_called()
+            self.assertFalse(read_settings({**env, 'APP_ENV': 'production', field: ''}).client_delete_user_ids)
+
     def test_optional_services_and_secret_repr(self):
         settings = read_settings(ENV)
         self.assertNotIn(ENV['TELEGRAM_BOT_TOKEN'], repr(settings))
@@ -75,6 +94,36 @@ class ConfigurationTest(unittest.TestCase):
 
 
 class AuthorizationTest(unittest.IsolatedAsyncioTestCase):
+    def test_deletion_capability_rechecks_grants_and_production_gate(self):
+        env = {**ENV, 'APP_ENV': 'testing', 'TELEGRAM_ALLOWED_USER_IDS': '8,9'}
+        field = 'TELEGRAM_CLIENT_DELETE_USER_IDS'
+        capability = 'client.delete'
+        bot = update(8)
+        bot.effective_user.is_bot = True
+        with (patch.dict(os.environ, env, clear=True),
+              patch('authorization._startup_app_env', None)):
+            self.assertTrue(has_capability(update(), capability))
+            self.assertFalse(has_capability(update(8), capability))
+            os.environ[field] = '8'
+            self.assertTrue(has_capability(update(8), capability))
+            for denied in (update(9), update(10), update(8, 80), bot, SimpleNamespace()):
+                self.assertFalse(has_capability(denied, capability))
+            self.assertFalse(has_capability(update(), 'client.import'))
+            for invalid in ('10', '8,10', 'invalid'):
+                os.environ[field] = invalid
+                self.assertFalse(has_capability(update(8), capability))
+                self.assertFalse(has_capability(update(), capability))
+            os.environ[field] = ''
+            self.assertFalse(has_capability(update(8), capability))
+            os.environ['APP_ENV'] = 'production'
+            self.assertTrue(has_capability(update(), capability))
+            os.environ[field] = '8'
+            self.assertFalse(has_capability(update(8), capability))
+            set_authorization_environment('production')
+            os.environ['APP_ENV'] = 'testing'
+            set_authorization_environment('testing')
+            self.assertFalse(has_capability(update(8), capability))
+
     async def test_both_allowlists_required_and_silent_denial(self):
         callback = AsyncMock()
         guarded = owner_only(callback)

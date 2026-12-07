@@ -21,7 +21,7 @@ TOUR_TOPICS = {
             '“Get client Mary Lee”\n'
             '“Update client Mary Lee, status touring”\n\n'
             "Close voice matches require confirmation before an update, and "
-            "client deletion is Owner-only and always requires confirmation."
+            "client deletion requires deletion permission and always requires confirmation."
         ),
     },
     "3": {

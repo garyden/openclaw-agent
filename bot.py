@@ -18,7 +18,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from openai import OpenAI
 
 from app_config import load_settings, read_app_env, ConfigurationError
-from authorization import allowed_chat, authorized, crm_authorized, crm_user_only, owner_only
+from authorization import (
+    allowed_chat, authorized, crm_authorized, crm_user_only, has_capability, owner_only,
+    set_authorization_environment,
+)
 from natural_crm import NaturalCRM, parse_request as parse_crm_request
 from ai_parser import parse_user_intent
 from utils import debug, parse_city_state
@@ -78,6 +81,7 @@ def get_openai_client():
 def initialize_runtime():
     global TOKEN, crm
     settings = load_settings()
+    set_authorization_environment(settings.app_env)
     crm = ClientManager(settings.crm_memory_path)
     TOKEN = settings.token
     return settings
@@ -118,7 +122,7 @@ VOICE_ROUTER_INTENTS = {
 }
 
 
-DELETE_CLIENT_DENIAL = "只有所有者可以删除客户。 / Only the Owner can delete clients."
+DELETE_CLIENT_DENIAL = "您没有删除客户的权限。 / You don't have permission to delete clients."
 
 
 def pending_key(update: Update) -> tuple[int, int] | None:
@@ -251,7 +255,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Voice: get client Mary Lee\n\n"
         "Update client:\n"
         "Voice: update client Mary Lee, status touring, next follow up 2026 July 10\n\n"
-        "Remove client safely (Owner only):\n"
+        "Remove client safely (requires deletion permission):\n"
         "/delete_client Mary Lee\n"
         "Voice: remove Mary Lee\n"
         "Then confirm or cancel the deletion preview.\n\n"
@@ -857,8 +861,18 @@ def format_delete_client_preview(client: dict, heard_name: str = "") -> str:
     )
 
 
-async def delete_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def require_client_delete(update: Update) -> bool:
     if update.message is None:
+        return False
+    if has_capability(update, "client.delete"):
+        return True
+    if crm_authorized(update):
+        await update.message.reply_text(DELETE_CLIENT_DENIAL)
+    return False
+
+
+async def delete_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_client_delete(update):
         return
     text = update.message.text or ""
     parts = text.split(maxsplit=1)
@@ -869,6 +883,8 @@ async def delete_client_command(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def prepare_delete_client(update: Update, client_name: str) -> bool:
+    if not await require_client_delete(update):
+        return True
     key = pending_key(update)
     if key is None:
         await update.message.reply_text("Could not identify the current Telegram user.")
@@ -896,7 +912,7 @@ async def prepare_delete_client(update: Update, client_name: str) -> bool:
 async def confirm_delete_client_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
-    if update.message is None:
+    if not await require_client_delete(update):
         return
     key = pending_key(update)
     action = pending_client_actions.get(key) if key is not None else None
@@ -915,7 +931,7 @@ async def confirm_delete_client_command(
 
 
 async def cancel_delete_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message is None:
+    if not await require_client_delete(update):
         return
     key = pending_key(update)
     action = pending_client_actions.get(key) if key is not None else None
@@ -1168,9 +1184,7 @@ async def route_voice_intent(
         return True
 
     if intent == "delete_client":
-        if not authorized(update):
-            if update.message is not None and crm_authorized(update):
-                await update.message.reply_text(DELETE_CLIENT_DENIAL)
+        if not await require_client_delete(update):
             return True
         client_name = str(intent_data.get("client_name") or "").strip()
         if not client_name:
@@ -1533,15 +1547,14 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 return
 
             log_event("voice_legacy_routed")
-            key = pending_key(update)
-            pending_draft = pending_email_drafts.get(key) if key is not None else None
-
             intent_data = extract_voice_intent_with_openai(text)
             if not intent_data or intent_data.get("intent") == "unknown":
                 intent_data = parse_voice_delete_intent(text) or intent_data
             if await route_voice_intent(update, intent_data, text):
                 return
 
+            key = pending_key(update)
+            pending_draft = pending_email_drafts.get(key) if key is not None else None
             if pending_draft is not None:
                 draft = get_pending_email_draft(pending_draft)
                 revised_draft = revise_email_draft_with_openai(draft, text, agent_profile)
@@ -1935,19 +1948,17 @@ def main():
         app.add_handler(CommandHandler("get_client", crm_user_only(get_client_command, command_name="get_client")))
         app.add_handler(CommandHandler(
             "delete_client",
-            owner_only(delete_client_command, command_name="delete_client", crm_denial_reply=DELETE_CLIENT_DENIAL),
+            crm_user_only(delete_client_command, command_name="delete_client"),
             filters=filters.UpdateType.MESSAGE,
         ))
         app.add_handler(CommandHandler(
             "confirm_delete_client",
-            owner_only(confirm_delete_client_command, command_name="confirm_delete_client",
-                       crm_denial_reply=DELETE_CLIENT_DENIAL),
+            crm_user_only(confirm_delete_client_command, command_name="confirm_delete_client"),
             filters=filters.UpdateType.MESSAGE,
         ))
         app.add_handler(CommandHandler(
             "cancel_delete_client",
-            owner_only(cancel_delete_client_command, command_name="cancel_delete_client",
-                       crm_denial_reply=DELETE_CLIENT_DENIAL),
+            crm_user_only(cancel_delete_client_command, command_name="cancel_delete_client"),
             filters=filters.UpdateType.MESSAGE,
         ))
         app.add_handler(CommandHandler(

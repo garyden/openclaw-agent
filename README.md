@@ -36,6 +36,15 @@ chat. Use private chats for CRM work. Run
 `.venv/bin/python -B bot.py` from the intended checkout once its environment is
 configured. Keep the process environment fixed for the lifetime of the bot.
 
+`TELEGRAM_CLIENT_DELETE_USER_IDS` optionally delegates client deletion in
+Development and Testing. Leave it unset or blank for Owner-only deletion. It
+accepts comma-separated positive IDs already listed in
+`TELEGRAM_ALLOWED_USER_IDS`. The grant covers deletion previews, confirmation,
+and cancellation in allowed chats. It grants no administrative access or other
+business permissions. Production requires this setting to be empty during
+Phase 1.4B. To revoke a grant, remove the ID from the bot configuration and
+restart the process. Restarting also clears pending previews.
+
 All CRM commands and legacy property and memory commands share the selected
 store. Relative `CRM_MEMORY_PATH` overrides in development and testing resolve
 from the checkout. Development rejects a symlinked `memory/` directory, paths

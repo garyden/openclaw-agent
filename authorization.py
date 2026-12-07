@@ -3,7 +3,17 @@ from crm_logging import log_event
 from functools import wraps
 import os
 from time import monotonic
-from app_config import ConfigurationError, parse_ids
+from app_config import ConfigurationError, parse_ids, read_client_delete_grants
+
+
+_startup_app_env = None
+
+
+def set_authorization_environment(app_env):
+    """Remember a Production startup even if the process environment later changes."""
+    global _startup_app_env
+    if _startup_app_env != 'production':
+        _startup_app_env = app_env
 
 
 def allowed_chat(chat_id) -> bool:
@@ -43,6 +53,18 @@ def authorized(update) -> bool:
 
 def crm_authorized(update) -> bool:
     return rejection_category(update, allow_daily_users=True) is None
+
+
+def has_capability(update, capability: str) -> bool:
+    if capability != 'client.delete' or not crm_authorized(update):
+        return False
+    try:
+        users = parse_ids(os.getenv('TELEGRAM_ALLOWED_USER_IDS', ''),
+                          'TELEGRAM_ALLOWED_USER_IDS', positive=True)
+        grants = read_client_delete_grants(os.environ, users, startup_app_env=_startup_app_env)
+    except ConfigurationError:
+        return False
+    return authorized(update) or update.effective_user.id in grants
 
 
 # Process-wide, bounded to three categories; never retain identities or request data.

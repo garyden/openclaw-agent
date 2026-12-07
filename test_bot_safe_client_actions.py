@@ -36,6 +36,9 @@ class FakeUpdate:
 
 class BotSafeClientActionsTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch.dict("os.environ", {
+            "APP_ENV": "testing", "TELEGRAM_OWNER_IDS": "7", "TELEGRAM_ALLOWED_CHAT_IDS": "7",
+        }, clear=True))
         bot.pending_client_actions.clear()
         self.client = {
             "name": "Alex Chen",
@@ -49,7 +52,7 @@ class BotSafeClientActionsTest(unittest.IsolatedAsyncioTestCase):
         fake_crm = MagicMock()
         fake_crm.get_client.return_value = None
         fake_crm.list_clients.return_value = [self.client]
-        with patch("bot.authorized", return_value=True), patch("bot.crm", fake_crm):
+        with patch("bot.crm", fake_crm):
             handled = await bot.route_voice_intent(
                 update,
                 {"intent": "delete_client", "client_name": "Alex Chan", "fields": {}},

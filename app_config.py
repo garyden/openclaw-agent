@@ -133,6 +133,17 @@ def parse_ids(value: str, field: str, *, positive: bool = False) -> frozenset[in
     return ids
 
 
+def read_client_delete_grants(env, crm_users, *, startup_app_env=None) -> frozenset[int]:
+    field_name = 'TELEGRAM_CLIENT_DELETE_USER_IDS'
+    grants = parse_ids(env.get(field_name, ''), field_name, positive=True)
+    app_env = read_app_env(env)
+    if grants and (app_env == 'production' or startup_app_env == 'production'):
+        raise ConfigurationError(f'{field_name} must be empty in production')
+    if not grants.issubset(crm_users):
+        raise ConfigurationError(f'{field_name} must be a subset of TELEGRAM_ALLOWED_USER_IDS')
+    return grants
+
+
 @dataclass(frozen=True)
 class Settings:
     # repr=False prevents accidental token disclosure in logs or exceptions.
@@ -142,6 +153,7 @@ class Settings:
     app_env: str
     crm_memory_path: Path = field(repr=False)
     allowed_user_ids: frozenset[int] = field(default_factory=frozenset, repr=False)
+    client_delete_user_ids: frozenset[int] = field(default_factory=frozenset, repr=False)
 
 
 def read_settings(environ=None) -> Settings:
@@ -157,6 +169,7 @@ def read_settings(environ=None) -> Settings:
 
     users = parse_ids(env.get('TELEGRAM_ALLOWED_USER_IDS', ''),
                       'TELEGRAM_ALLOWED_USER_IDS', positive=True)
+    delete_users = read_client_delete_grants(env, users)
 
     smtp_fields = ('EMAIL_HOST', 'EMAIL_PORT', 'EMAIL_USER', 'EMAIL_PASSWORD')
     if any(env.get(key, '').strip() for key in smtp_fields):
@@ -187,7 +200,7 @@ def read_settings(environ=None) -> Settings:
             ZoneInfo(env.get('DAILY_BRIEF_TIMEZONE', 'America/New_York'))
         except (ZoneInfoNotFoundError, ValueError):
             raise ConfigurationError('DAILY_BRIEF_TIMEZONE must be a valid timezone') from None
-    return Settings(token, owners, chats, app_env, resolve_memory_path(env), users)
+    return Settings(token, owners, chats, app_env, resolve_memory_path(env), users, delete_users)
 
 
 def load_settings(env_path: Path | str | None = None) -> Settings:
