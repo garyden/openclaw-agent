@@ -60,13 +60,15 @@ def log_rejection(category):
         log_event('authorization_' + category)
 
 
-def _guard(callback, *, allow_daily_users, command_name):
+def _guard(callback, *, allow_daily_users, command_name, crm_denial_reply=None):
     @wraps(callback)
     async def guarded(update, context):
         category = rejection_category(update, allow_daily_users=allow_daily_users)
         if category is not None:
             log_rejection(category)
-            # No Telegram reply or customer-data access on rejection.
+            # Feedback is opt-in and available only to an authorized CRM user.
+            if crm_denial_reply and getattr(update, 'message', None) is not None and crm_authorized(update):
+                await update.message.reply_text(crm_denial_reply)
             return None
         if command_name is not None:
             log_event('command_received', command_name)
@@ -77,8 +79,9 @@ def _guard(callback, *, allow_daily_users, command_name):
     return guarded
 
 
-def owner_only(callback, *, command_name=None):
-    return _guard(callback, allow_daily_users=False, command_name=command_name)
+def owner_only(callback, *, command_name=None, crm_denial_reply=None):
+    return _guard(callback, allow_daily_users=False, command_name=command_name,
+                  crm_denial_reply=crm_denial_reply)
 
 
 def crm_user_only(callback, *, command_name=None):

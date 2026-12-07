@@ -83,12 +83,13 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
         for mocked in self.forbidden:
             mocked.assert_not_called()
 
-    async def dispatch(self, text, user=7, chat=70, voice=False, edited=False):
+    async def dispatch(self, text, user=7, chat=70, voice=False, edited=False, is_bot=False):
         self.number += 1
         self.reply.reset_mock()
         entities = [MessageEntity(MessageEntity.BOT_COMMAND, 0, len(text.split()[0]))] if text and text.startswith('/') else None
         message = Message(message_id=self.number, date=datetime(2026, 11, 14, tzinfo=timezone.utc),
-                          chat=Chat(chat, Chat.PRIVATE), from_user=User(user, 'Test Owner', False),
+                          chat=Chat(chat, Chat.PRIVATE),
+                          from_user=User(user, 'Synthetic User', is_bot) if user is not None else None,
                           text=text, entities=entities,
                           voice=Voice('synthetic-audio', 'synthetic-unique', 1) if voice else None)
         message.set_bot(self.app.bot)
@@ -338,8 +339,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
         with patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}):
             for command in ('/diagnose_voice_draft', '/client_import_template', '/import_clients',
                             '/confirm_import_clients', '/cancel_import_clients',
-                            '/delete_client Dispatch Test Client', '/confirm_delete_client',
-                            '/cancel_delete_client', '/send_last_email', '/confirm_send_email',
+                            '/send_last_email', '/confirm_send_email',
                             'AI: show memory'):
                 with self.subTest(command=command):
                     self.assertEqual(await self.dispatch(command, user=8), '')
@@ -348,8 +348,78 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                   patch('bot.transcribe_voice_file', return_value='remove Dispatch Test Client'),
                   patch('bot.extract_voice_intent_with_openai', return_value={'intent': 'unknown'}),
                   patch('bot.prepare_delete_client', new_callable=AsyncMock) as prepare):
-                self.assertEqual(await self.dispatch(None, user=8, voice=True), '')
+                self.assertEqual(await self.dispatch(None, user=8, voice=True),
+                                 '只有所有者可以删除客户。 / Only the Owner can delete clients.')
                 prepare.assert_not_awaited()
+
+    async def test_client_deletion_denial_only_replies_to_authorized_crm_users(self):
+        import bot
+
+        commands = ('/delete_client John Smith', '/confirm_delete_client', '/cancel_delete_client')
+        denial = '只有所有者可以删除客户。 / Only the Owner can delete clients.'
+        with (patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}),
+              patch('bot.pending_client_actions') as pending,
+              patch.object(self.crm, 'get_client') as get,
+              patch.object(self.crm, 'list_clients') as clients):
+            for command in commands:
+                with self.subTest(command=command):
+                    self.assertEqual(await self.dispatch(command, user=8), denial)
+                    self.reply.assert_awaited_once_with(denial)
+                    for identity in ({'user': 9}, {'user': 8, 'chat': 71}, {'user': None},
+                                     {'user': 8, 'is_bot': True}, {'user': 8, 'edited': True}):
+                        self.assertEqual(await self.dispatch(command, **identity), '')
+            self.assertEqual(pending.mock_calls, [])
+            get.assert_not_called()
+            clients.assert_not_called()
+
+    async def test_chinese_voice_deletion_preview_and_denial(self):
+        denial = '只有所有者可以删除客户。 / Only the Owner can delete clients.'
+        phrases = ('请去掉客户 John Smith', '请去掉 John Smith 这个客户', '请移除客户 John Smith')
+        audio = SimpleNamespace(download_to_drive=AsyncMock())
+        with (patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}),
+              patch('bot.pending_client_actions', {}) as pending,
+              patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=audio)) as download,
+              patch('bot.transcribe_voice_file') as transcribe,
+              patch('bot.extract_voice_intent_with_openai', return_value={'intent': 'unknown'}) as extract,
+              patch('bot.extract_voice_client_update_with_openai', return_value=None),
+              patch.object(self.crm, 'get_client', wraps=self.crm.get_client) as get,
+              patch.object(self.crm, 'list_clients', wraps=self.crm.list_clients) as clients):
+            for phrase in phrases:
+                with self.subTest(phrase=phrase):
+                    transcribe.return_value = phrase
+                    self.assertEqual(await self.dispatch(None, user=8, voice=True), denial)
+                    self.reply.assert_awaited_once_with(denial)
+                    self.assertEqual(pending, {})
+                    get.assert_not_called()
+                    clients.assert_not_called()
+
+            extract.return_value = {'intent': 'delete_client', 'client_name': 'John Smith'}
+            self.assertEqual(await self.dispatch(None, user=8, voice=True), denial)
+            extract.return_value = {'intent': 'unknown'}
+            for phrase in ('请去掉客户备注', '请移除 John Smith', '请移除客户 John Smith and John Lee'):
+                transcribe.return_value = phrase
+                self.assertEqual(await self.dispatch(None, voice=True), f'Transcription:\n{phrase}')
+                self.assertEqual(pending, {})
+            download.reset_mock()
+            for identity in ({'user': 9}, {'user': 8, 'chat': 71}, {'user': None}, {'user': 8, 'is_bot': True}):
+                self.assertEqual(await self.dispatch(None, voice=True, **identity), '')
+            download.assert_not_awaited()
+            get.assert_not_called()
+            clients.assert_not_called()
+
+            transcribe.return_value = phrases[0]
+            self.assertIn('/confirm_delete_client', await self.dispatch(None, voice=True))
+            self.assertEqual(pending[(7, 70)], {'kind': 'delete_client', 'client_name': 'John Smith'})
+
+    async def test_deletion_denial_reply_failure_is_sanitized(self):
+        with (patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}),
+              self.assertLogs('bot', level='WARNING') as logs):
+            self.reply.side_effect = RuntimeError('synthetic-private-deletion-reply-failure')
+            await self.dispatch('/delete_client Synthetic Private Client', user=8)
+        self.reply.assert_awaited_once()
+        self.assertIn('request_failed', [record.msg for record in logs.records])
+        self.assertNotIn('synthetic-private-deletion-reply-failure', '\n'.join(logs.output))
+        self.assertNotIn('Synthetic Private Client', '\n'.join(logs.output))
 
     async def test_daily_user_cannot_dispatch_legacy_property_or_town_requests(self):
         requests = (

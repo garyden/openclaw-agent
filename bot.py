@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from openai import OpenAI
 
 from app_config import load_settings, read_app_env, ConfigurationError
-from authorization import allowed_chat, authorized, crm_user_only, owner_only
+from authorization import allowed_chat, authorized, crm_authorized, crm_user_only, owner_only
 from natural_crm import NaturalCRM, parse_request as parse_crm_request
 from ai_parser import parse_user_intent
 from utils import debug, parse_city_state
@@ -116,6 +116,9 @@ VOICE_ROUTER_INTENTS = {
     "generate_birthday_email",
     "unknown",
 }
+
+
+DELETE_CLIENT_DENIAL = "只有所有者可以删除客户。 / Only the Owner can delete clients."
 
 
 def pending_key(update: Update) -> tuple[int, int] | None:
@@ -1166,6 +1169,8 @@ async def route_voice_intent(
 
     if intent == "delete_client":
         if not authorized(update):
+            if update.message is not None and crm_authorized(update):
+                await update.message.reply_text(DELETE_CLIENT_DENIAL)
             return True
         client_name = str(intent_data.get("client_name") or "").strip()
         if not client_name:
@@ -1345,10 +1350,15 @@ def parse_voice_client_update(text: str) -> tuple[str, str] | None:
 
 
 def parse_voice_delete_intent(text: str) -> dict | None:
-    cleaned = text.strip().rstrip(".")
+    cleaned = text.strip().rstrip(".。")
+    # The colloquial alternatives require an explicit client marker and a name.
+    # Limit the new fallback to Latin-script names of two or more words.
+    name = r"([A-Za-z]+(?:[-'’][A-Za-z]+)*(?:\s+(?!and\b|or\b)[A-Za-z]+(?:[-'’][A-Za-z]+)*)+)"
     patterns = [
         r"^(?:please\s+)?(?:remove|delete)(?:\s+client)?\s+(.+)$",
-        r"^(?:删除|刪除)(?:客户|客戶)?\s*(.+)$",
+        r"^(?:删除|刪除)\s*(?!\s|房产|房產|房子|物业|物業)(?:客户|客戶)?\s*(.+)$",
+        rf"^(?:请|請)?\s*(?:去掉|移除)\s*(?:客户|客戶)\s*{name}$",
+        rf"^(?:请|請)?\s*(?:去掉|移除)\s*{name}\s*(?:这个客户|這個客戶)$",
     ]
     for pattern in patterns:
         match = re.match(pattern, cleaned, flags=re.IGNORECASE)
@@ -1925,17 +1935,19 @@ def main():
         app.add_handler(CommandHandler("get_client", crm_user_only(get_client_command, command_name="get_client")))
         app.add_handler(CommandHandler(
             "delete_client",
-            owner_only(delete_client_command, command_name="delete_client"),
+            owner_only(delete_client_command, command_name="delete_client", crm_denial_reply=DELETE_CLIENT_DENIAL),
             filters=filters.UpdateType.MESSAGE,
         ))
         app.add_handler(CommandHandler(
             "confirm_delete_client",
-            owner_only(confirm_delete_client_command, command_name="confirm_delete_client"),
+            owner_only(confirm_delete_client_command, command_name="confirm_delete_client",
+                       crm_denial_reply=DELETE_CLIENT_DENIAL),
             filters=filters.UpdateType.MESSAGE,
         ))
         app.add_handler(CommandHandler(
             "cancel_delete_client",
-            owner_only(cancel_delete_client_command, command_name="cancel_delete_client"),
+            owner_only(cancel_delete_client_command, command_name="cancel_delete_client",
+                       crm_denial_reply=DELETE_CLIENT_DENIAL),
             filters=filters.UpdateType.MESSAGE,
         ))
         app.add_handler(CommandHandler(
