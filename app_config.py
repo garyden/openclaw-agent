@@ -37,7 +37,7 @@ def _inside_git_checkout(path: Path) -> bool:
     return any(os.path.lexists(parent / '.git') for parent in path.parents)
 
 
-def validate_production_memory(path: Path) -> None:
+def validate_production_memory(path: Path, *, validate_xml=True) -> None:
     if not path.is_absolute():
         raise ConfigurationError('Production CRM_MEMORY_PATH must be absolute')
     if '\x00' in str(path):
@@ -51,9 +51,10 @@ def validate_production_memory(path: Path) -> None:
                 or not os.access(resolved, os.R_OK | os.W_OK)
                 or not os.access(resolved.parent, os.W_OK | os.X_OK)):
             raise ConfigurationError('Production CRM_MEMORY_PATH must be a readable and writable regular file in a writable directory')
-        with resolved.open('r+b') as source:
-            if ET.parse(source).getroot().tag != 'memory':
-                raise ConfigurationError('Production CRM_MEMORY_PATH must have a <memory> XML root')
+        if validate_xml:
+            with resolved.open('r+b') as source:
+                if ET.parse(source).getroot().tag != 'memory':
+                    raise ConfigurationError('Production CRM_MEMORY_PATH must have a <memory> XML root')
     except (OSError, RuntimeError, ET.ParseError, UnicodeError, LookupError):
         raise ConfigurationError('Production CRM_MEMORY_PATH must point to existing accessible CRM XML') from None
 
@@ -85,7 +86,7 @@ def _resolve_development_memory(raw_path, *, checkout_relative: bool) -> Path:
         raise ConfigurationError('Development CRM_MEMORY_PATH is invalid') from None
 
 
-def resolve_memory_path(environ=None, *, explicit_path=None) -> Path:
+def resolve_memory_path(environ=None, *, explicit_path=None, validate_xml=True) -> Path:
     env = os.environ if environ is None else environ
     app_env = read_app_env(env)
     configured = env.get('CRM_MEMORY_PATH', '').strip()
@@ -93,7 +94,7 @@ def resolve_memory_path(environ=None, *, explicit_path=None) -> Path:
         if not configured:
             raise ConfigurationError('CRM_MEMORY_PATH is required in production')
         path = Path(configured)
-        validate_production_memory(path)
+        validate_production_memory(path, validate_xml=validate_xml)
         resolved = path.resolve()
         if explicit_path is not None and Path(explicit_path).resolve() != resolved:
             raise ConfigurationError('Production CRM must use CRM_MEMORY_PATH')

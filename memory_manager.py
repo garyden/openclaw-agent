@@ -1,18 +1,26 @@
+from contextlib import contextmanager
 import re
 import xml.etree.ElementTree as ET
 
-from app_config import read_app_env, resolve_memory_path
+from app_config import read_app_env, resolve_memory_path, validate_production_memory
 from client_manager import ClientManager
-from crm_storage import write_memory
+from crm_storage import create_memory_file, memory_write_transaction, write_memory
 from utils import xml_escape
 
 
-def _load_memory():
+@contextmanager
+def _edit_memory():
     production = read_app_env() == 'production'
-    path = resolve_memory_path()
-    if not production and not path.exists():
-        ClientManager(path)
+    path = resolve_memory_path(validate_xml=False)
+    with memory_write_transaction(path, create_parent=not production):
+        if production:
+            validate_production_memory(path)
+        elif not path.exists():
+            create_memory_file(path)
+        yield path, production, _read_memory(path)
 
+
+def _read_memory(path):
     content = path.read_text(encoding='utf-8')
     root = ET.fromstring(content, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
     if root.tag != 'memory':
@@ -29,7 +37,7 @@ def _load_memory():
             if root.find(tag) is None:
                 ET.SubElement(root, tag)
         content = ET.tostring(root, encoding='unicode', short_empty_elements=False)
-    return path, production, content
+    return content
 
 
 def _save_memory(path, production, content):
@@ -38,98 +46,103 @@ def _save_memory(path, production, content):
 
 
 def ensure_memory_file():
-    _load_memory()
+    load_memory()
 
 
 def load_memory():
-    return _load_memory()[2]
+    production = read_app_env() == 'production'
+    path = resolve_memory_path()
+    if not production and not path.exists():
+        ClientManager(path)
+    return _read_memory(path)
 
 
 def append_fact(text):
-    path, production, content = _load_memory()
-    new_fact = f"        <fact>{xml_escape(text)}</fact>\n"
-    content = content.replace("</facts>", new_fact + "    </facts>", 1)
-    _save_memory(path, production, content)
+    with _edit_memory() as (path, production, content):
+        new_fact = f"        <fact>{xml_escape(text)}</fact>\n"
+        content = content.replace("</facts>", new_fact + "    </facts>", 1)
+        _save_memory(path, production, content)
 
 
 def delete_property(address):
     if not address or not address.strip():
         return False, "没有提供房产地址。"
 
-    path, production, content = _load_memory()
+    with _edit_memory() as (path, production, content):
+        properties_match = re.search(r"<properties>(.*?)</properties>", content, re.DOTALL)
+        if not properties_match:
+            return False, "memory 里没有 properties 区块。"
 
-    properties_match = re.search(r"<properties>(.*?)</properties>", content, re.DOTALL)
-    if not properties_match:
-        return False, "memory 里没有 properties 区块。"
+        properties_inner = properties_match.group(1)
+        property_blocks = re.findall(r"<property>(.*?)</property>", properties_inner, re.DOTALL)
 
-    properties_inner = properties_match.group(1)
-    property_blocks = re.findall(r"<property>(.*?)</property>", properties_inner, re.DOTALL)
+        if not property_blocks:
+            return False, "目前 memory 里还没有房产记录。"
 
-    if not property_blocks:
-        return False, "目前 memory 里还没有房产记录。"
+        target = address.strip().lower()
 
-    target = address.strip().lower()
+        def extract_address(block):
+            match = re.search(r"<address>(.*?)</address>", block, re.DOTALL)
+            return match.group(1).strip() if match else ""
 
-    def extract_address(block):
-        match = re.search(r"<address>(.*?)</address>", block, re.DOTALL)
-        return match.group(1).strip() if match else ""
+        exact_matches = []
+        partial_matches = []
 
-    exact_matches = []
-    partial_matches = []
+        for block in property_blocks:
+            block_address = extract_address(block)
+            normalized = block_address.lower()
 
-    for block in property_blocks:
-        block_address = extract_address(block)
-        normalized = block_address.lower()
+            if normalized == target:
+                exact_matches.append((block, block_address))
+            elif target in normalized:
+                partial_matches.append((block, block_address))
 
-        if normalized == target:
-            exact_matches.append((block, block_address))
-        elif target in normalized:
-            partial_matches.append((block, block_address))
+        # 优先精确匹配
+        if len(exact_matches) == 1:
+            block_to_delete, matched_address = exact_matches[0]
+        elif len(exact_matches) > 1:
+            matched_list = "\n".join([f"- {addr}" for _, addr in exact_matches])
+            return False, f"找到多套完全匹配的房产，请提供更完整地址：\n{matched_list}"
+        elif len(partial_matches) == 1:
+            block_to_delete, matched_address = partial_matches[0]
+        elif len(partial_matches) > 1:
+            matched_list = "\n".join([f"- {addr}" for _, addr in partial_matches])
+            return False, f"找到多套包含关键词「{address}」的房产，请提供更完整地址：\n{matched_list}"
+        else:
+            return False, f"没有找到包含地址关键词「{address}」的房产。"
 
-    # 优先精确匹配
-    if len(exact_matches) == 1:
-        block_to_delete, matched_address = exact_matches[0]
-    elif len(exact_matches) > 1:
-        matched_list = "\n".join([f"- {addr}" for _, addr in exact_matches])
-        return False, f"找到多套完全匹配的房产，请提供更完整地址：\n{matched_list}"
-    elif len(partial_matches) == 1:
-        block_to_delete, matched_address = partial_matches[0]
-    elif len(partial_matches) > 1:
-        matched_list = "\n".join([f"- {addr}" for _, addr in partial_matches])
-        return False, f"找到多套包含关键词「{address}」的房产，请提供更完整地址：\n{matched_list}"
-    else:
-        return False, f"没有找到包含地址关键词「{address}」的房产。"
+        updated_blocks = []
+        for block in property_blocks:
+            if block == block_to_delete:
+                continue
+            updated_blocks.append(block)
 
-    updated_blocks = []
-    for block in property_blocks:
-        if block == block_to_delete:
-            continue
-        updated_blocks.append(block)
+        new_properties_section = "    <properties>\n"
+        for block in updated_blocks:
+            new_properties_section += "        <property>" + block + "</property>\n"
+        new_properties_section += "    </properties>"
 
-    new_properties_section = "    <properties>\n"
-    for block in updated_blocks:
-        new_properties_section += "        <property>" + block + "</property>\n"
-    new_properties_section += "    </properties>"
+        content = re.sub(
+            r"<properties>.*?</properties>",
+            new_properties_section,
+            content,
+            flags=re.DOTALL
+        )
 
-    content = re.sub(
-        r"<properties>.*?</properties>",
-        new_properties_section,
-        content,
-        flags=re.DOTALL
-    )
+        _save_memory(path, production, content)
 
-    _save_memory(path, production, content)
+        return True, f"已删除房产：{matched_address}"
 
-    return True, f"已删除房产：{matched_address}"
 
 def append_preference(text):
-    path, production, content = _load_memory()
+    with _edit_memory() as (path, production, content):
 
-    new_pref = f"        <preference>{xml_escape(text)}</preference>\n"
-    if "</preferences>" in content:
-        content = content.replace("</preferences>", new_pref + "    </preferences>")
+        new_pref = f"        <preference>{xml_escape(text)}</preference>\n"
+        if "</preferences>" in content:
+            content = content.replace("</preferences>", new_pref + "    </preferences>")
 
-    _save_memory(path, production, content)
+        _save_memory(path, production, content)
+
 
 def append_property(
     address,
@@ -156,11 +169,11 @@ def append_property(
     decision="",
 ):
     address_key = " ".join((address or "").lower().strip().split())
-    path, production, content = _load_memory()
-    if _property_exists(content, address_key):
-        return False
+    with _edit_memory() as (path, production, content):
+        if _property_exists(content, address_key):
+            return False
 
-    new_property = f"""        <property>
+        new_property = f"""        <property>
             <address>{xml_escape(address_key) or 'unknown'}</address>
             <price>{xml_escape(price) or 'unknown'}</price>
             <size>{xml_escape(size) or 'unknown'}</size>
@@ -186,13 +199,14 @@ def append_property(
         </property>
 """
 
-    insert_pos = content.rfind("</properties>")
-    if insert_pos != -1:
-        content = content[:insert_pos] + new_property + content[insert_pos:]
+        insert_pos = content.rfind("</properties>")
+        if insert_pos != -1:
+            content = content[:insert_pos] + new_property + content[insert_pos:]
 
-    _save_memory(path, production, content)
+        _save_memory(path, production, content)
 
-    return True
+        return True
+
 
 def summarize_properties():
     content = load_memory()
@@ -260,18 +274,19 @@ def _property_exists(content, address):
     return False
 
 def clear_all_properties():
-    path, production, content = _load_memory()
+    with _edit_memory() as (path, production, content):
 
-    content = re.sub(
-        r"<properties>.*?</properties>",
-        "<properties>\n    </properties>",
-        content,
-        flags=re.DOTALL
-    )
+        content = re.sub(
+            r"<properties>.*?</properties>",
+            "<properties>\n    </properties>",
+            content,
+            flags=re.DOTALL
+        )
 
-    _save_memory(path, production, content)
+        _save_memory(path, production, content)
 
-    return "已清空所有房产记录。"
+        return "已清空所有房产记录。"
+
 
 def load_properties():
     content = load_memory()
@@ -313,7 +328,7 @@ def load_properties():
     return properties
 
 def append_memory_event(text):
-    path, production, content = _load_memory()
-    new_event = f"        <event>{xml_escape(text)}</event>\n"
-    content = content.replace("</history>", new_event + "    </history>", 1)
-    _save_memory(path, production, content)
+    with _edit_memory() as (path, production, content):
+        new_event = f"        <event>{xml_escape(text)}</event>\n"
+        content = content.replace("</history>", new_event + "    </history>", 1)
+        _save_memory(path, production, content)

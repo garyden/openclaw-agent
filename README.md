@@ -53,6 +53,35 @@ malformed, inaccessible, and checkout-local files before Telegram initialization
 targets and rejects hard-linked production files. Startup leaves existing
 production XML untouched. Authorized edits use atomic replacement.
 
+### Shared XML writes
+
+On supported POSIX hosts, every client, import, legacy memory, and property
+writer uses an exclusive `flock` before loading the current XML and holds it
+through validation and atomic replacement. This includes store creation and
+missing-section repair. The lock is released by closing its descriptor on
+success or failure. An ordinary read of an existing store does not take the
+writer lock.
+
+The empty lock file lives beside the canonical XML file as
+`<filename>.crm-lock`. It is created with mode `0600` subject to the service
+umask, owned by the service account, and retained between writes. Keep the
+store directory private and stable. The lock must be a regular file with one
+link and no group or other permissions. A writer fails if the lock is unsafe,
+locking is unsupported, or contention lasts five seconds. XML store names
+ending in `.crm-lock` are reserved. Writes also require an existing XML
+target to be a regular file with one link.
+
+Use a local POSIX filesystem that supports `flock` across processes and
+atomic replacement in the store directory. Every writer must use the same
+canonical store and locking protocol. Stop all writers before editing or
+restoring XML, moving the store, or replacing the lock file. Older bot
+processes and other tools that ignore the lock must stay offline during
+coordinated writes. Advisory locking cannot protect against a process that
+ignores it, and the lock does not make multiple separate operations atomic.
+Natural-language CRM confirmation still checks its record snapshot separately
+from the locked update, so another writer can change the record between those
+operations.
+
 Development and testing can generate drafts, while SMTP delivery is available
 only in production. An Owner must use `/send_last_email` to preview the exact
 recipient, subject, and body, then use `/confirm_send_email` in the same chat

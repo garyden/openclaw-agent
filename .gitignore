@@ -5,6 +5,7 @@
 config/agent_profile.json
 # XML/client stores, runtime output, and private notes
 *.xml
+*.crm-lock
 memory/
 data/
 logs/

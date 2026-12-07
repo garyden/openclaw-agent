@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app_config import read_app_env, resolve_memory_path, validate_production_memory
-from crm_storage import write_memory
+from crm_storage import create_memory_file, memory_write_transaction, write_memory
 
 VALID_STATUSES = {
     "new_lead",
@@ -169,32 +169,33 @@ class ClientManager:
 
         status = self._normalize_status(status)
 
-        root = self._load_root()
-        clients_node = self._get_or_create_clients_node(root)
+        with memory_write_transaction(Path(self.xml_path)):
+            root = self._load_root()
+            clients_node = self._get_or_create_clients_node(root)
 
-        if self._find_client_element(clients_node, name) is not None:
-            raise ValueError(f"Client '{name}' already exists.")
+            if self._find_client_element(clients_node, name) is not None:
+                raise ValueError(f"Client '{name}' already exists.")
 
-        client_data = {
-            "name": name,
-            "email": email.strip(),
-            "phone": phone.strip(),
-            "address": address.strip(),
-            "budget": budget.strip(),
-            "areas": areas.strip(),
-            "requirements": requirements.strip(),
-            "status": status,
-            "notes": notes.strip(),
-            "birthday": birthday.strip(),
-            "last_contact": last_contact.strip(),
-            "next_followup": next_followup.strip(),
-        }
+            client_data = {
+                "name": name,
+                "email": email.strip(),
+                "phone": phone.strip(),
+                "address": address.strip(),
+                "budget": budget.strip(),
+                "areas": areas.strip(),
+                "requirements": requirements.strip(),
+                "status": status,
+                "notes": notes.strip(),
+                "birthday": birthday.strip(),
+                "last_contact": last_contact.strip(),
+                "next_followup": next_followup.strip(),
+            }
 
-        client_el = ET.SubElement(clients_node, "client")
-        self._write_client_fields(client_el, client_data)
-        self._save_root(root)
+            client_el = ET.SubElement(clients_node, "client")
+            self._write_client_fields(client_el, client_data)
+            self._save_root(root)
 
-        return client_data
+            return client_data
 
     def get_client(self, name: str) -> Optional[Dict[str, Any]]:
         name = name.strip()
@@ -252,85 +253,88 @@ class ClientManager:
         if not fields:
             raise ValueError("No update fields provided.")
 
-        root = self._load_root()
-        clients_node = self._get_or_create_clients_node(root)
-        client_el = self._find_unique_client_element(clients_node, target_name)
+        with memory_write_transaction(Path(self.xml_path)):
+            root = self._load_root()
+            clients_node = self._get_or_create_clients_node(root)
+            client_el = self._find_unique_client_element(clients_node, target_name)
 
-        if client_el is None:
-            raise ValueError(f"Client '{target_name}' not found.")
+            if client_el is None:
+                raise ValueError(f"Client '{target_name}' not found.")
 
-        normalized_fields = self._normalize_input_fields(fields)
+            normalized_fields = self._normalize_input_fields(fields)
 
-        for key in normalized_fields:
-            if key not in CLIENT_FIELDS:
-                raise ValueError(f"Invalid client field: '{key}'")
+            for key in normalized_fields:
+                if key not in CLIENT_FIELDS:
+                    raise ValueError(f"Invalid client field: '{key}'")
 
-        new_name = str(normalized_fields.get("name", target_name)).strip()
-        if not new_name:
-            raise ValueError("Client name cannot be empty.")
+            new_name = str(normalized_fields.get("name", target_name)).strip()
+            if not new_name:
+                raise ValueError("Client name cannot be empty.")
 
-        if self._normalize_name(new_name) != self._normalize_name(target_name):
-            existing = self._find_client_element(clients_node, new_name)
-            if existing is not None:
-                raise ValueError(f"Client '{new_name}' already exists.")
+            if self._normalize_name(new_name) != self._normalize_name(target_name):
+                existing = self._find_client_element(clients_node, new_name)
+                if existing is not None:
+                    raise ValueError(f"Client '{new_name}' already exists.")
 
-        if "status" in normalized_fields:
-            normalized_fields["status"] = self._normalize_status(str(normalized_fields["status"]))
+            if "status" in normalized_fields:
+                normalized_fields["status"] = self._normalize_status(str(normalized_fields["status"]))
 
-        current_data = self._element_to_client_dict(client_el)
+            current_data = self._element_to_client_dict(client_el)
 
-        for key, value in normalized_fields.items():
-            current_data[key] = "" if value is None else str(value).strip()
+            for key, value in normalized_fields.items():
+                current_data[key] = "" if value is None else str(value).strip()
 
-        self._write_client_fields(client_el, current_data)
-        self._save_root(root)
+            self._write_client_fields(client_el, current_data)
+            self._save_root(root)
 
-        return current_data
+            return current_data
 
     def delete_client(self, name: str) -> bool:
         target_name = name.strip()
         if not target_name:
             return False
 
-        root = self._load_root()
-        clients_node = self._get_or_create_clients_node(root)
-        client_el = self._find_unique_client_element(clients_node, target_name)
+        with memory_write_transaction(Path(self.xml_path)):
+            root = self._load_root()
+            clients_node = self._get_or_create_clients_node(root)
+            client_el = self._find_unique_client_element(clients_node, target_name)
 
-        if client_el is None:
-            return False
+            if client_el is None:
+                return False
 
-        clients_node.remove(client_el)
-        self._save_root(root)
-        return True
+            clients_node.remove(client_el)
+            self._save_root(root)
+            return True
 
     def add_clients_batch(self, clients: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Validate all clients, then persist the complete batch in one atomic save."""
-        root = self._load_root()
-        clients_node = self._get_or_create_clients_node(root)
-        prepared = []
-        batch_names = set()
+        with memory_write_transaction(Path(self.xml_path)):
+            root = self._load_root()
+            clients_node = self._get_or_create_clients_node(root)
+            prepared = []
+            batch_names = set()
 
-        for raw_client in clients:
-            data = DEFAULT_CLIENT.copy()
-            data.update(self._normalize_input_fields(raw_client))
-            data["name"] = data["name"].strip()
-            if not data["name"]:
-                raise ValueError("Client name is required.")
-            data["status"] = self._normalize_status(data["status"] or "new_lead")
+            for raw_client in clients:
+                data = DEFAULT_CLIENT.copy()
+                data.update(self._normalize_input_fields(raw_client))
+                data["name"] = data["name"].strip()
+                if not data["name"]:
+                    raise ValueError("Client name is required.")
+                data["status"] = self._normalize_status(data["status"] or "new_lead")
 
-            name_key = self._normalize_name(data["name"])
-            if name_key in batch_names or self._find_client_element(clients_node, data["name"]) is not None:
-                raise ValueError(f"Client '{data['name']}' already exists.")
-            batch_names.add(name_key)
-            prepared.append(data)
+                name_key = self._normalize_name(data["name"])
+                if name_key in batch_names or self._find_client_element(clients_node, data["name"]) is not None:
+                    raise ValueError(f"Client '{data['name']}' already exists.")
+                batch_names.add(name_key)
+                prepared.append(data)
 
-        for data in prepared:
-            client_el = ET.SubElement(clients_node, "client")
-            self._write_client_fields(client_el, data)
+            for data in prepared:
+                client_el = ET.SubElement(clients_node, "client")
+                self._write_client_fields(client_el, data)
 
-        if prepared:
-            self._save_root(root)
-        return prepared
+            if prepared:
+                self._save_root(root)
+            return prepared
 
     def format_client_report(self, client: Dict[str, Any], lang: str = "en") -> str:
         if not client:
@@ -418,33 +422,28 @@ class ClientManager:
 
     def _ensure_memory_file(self) -> None:
         path = Path(self.xml_path)
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            root = ET.Element("memory")
-            ET.SubElement(root, "properties")
-            ET.SubElement(root, "towns")
-            ET.SubElement(root, "clients")
-            if write_memory(path, self._serialize_root(root), create=True):
+        with memory_write_transaction(path, create_parent=True):
+            if not path.exists() and create_memory_file(path):
                 return
 
-        try:
-            tree = ET.parse(self.xml_path)
-            root = tree.getroot()
+            try:
+                tree = ET.parse(self.xml_path)
+                root = tree.getroot()
 
-            if root.tag != "memory":
-                raise ValueError("Root tag must be <memory>")
+                if root.tag != "memory":
+                    raise ValueError("Root tag must be <memory>")
 
-            changed = False
-            for section in ("properties", "towns", "clients"):
-                if root.find(section) is None:
-                    ET.SubElement(root, section)
-                    changed = True
+                changed = False
+                for section in ("properties", "towns", "clients"):
+                    if root.find(section) is None:
+                        ET.SubElement(root, section)
+                        changed = True
 
-            if changed:
-                self._save_tree(tree)
+                if changed:
+                    self._save_tree(tree)
 
-        except ET.ParseError as exc:
-            raise ValueError(f"Invalid XML file: {self.xml_path}") from exc
+            except ET.ParseError as exc:
+                raise ValueError(f"Invalid XML file: {self.xml_path}") from exc
 
     def _load_root(self) -> ET.Element:
         if self._production:
