@@ -151,13 +151,60 @@ verification and explicit release approval, an approved Production
 backfill for legacy records, and deployment verification that the
 filesystem and all writers support the shared locking protocol.
 
-Production inspection and apply are disabled in this CLI. A future approved
-Production migration should stop all writers, verify the filesystem and
-locking setup, make and verify a private backup, inspect counts, and use a
-separately reviewed migration entry point. Verify unique IDs, unchanged
-client counts and fields, and representative read-only behavior before
-resuming writers. Coordinate any restore with all writers stopped and account
-for changes accepted after the backup.
+The Development CLI refuses Production. The separately authorized Production
+tool requires `APP_ENV=production`, a configured `CRM_MEMORY_PATH`, and
+`--target` with the identical canonical absolute path. Run it as the service
+account with file mode `0600` and parent directory mode `0700`. Use a
+maintenance window with all bot instances, restore tools, and other writers
+stopped. Verify the filesystem's cross-process locking, same-directory atomic
+replacement, and file and directory sync behavior before apply. Keep the
+directory and its ancestors stable and inaccessible to untrusted writers.
+Path checks and advisory locking depend on these operating conditions.
+POSIX mode bits alone do not establish effective access when filesystem ACLs
+are present. Production preflight must inspect effective ACLs on the store
+and its containing directory, verify ancestor directory stability and access
+restrictions, and confirm that untrusted principals cannot modify the store,
+backup, lock file, or directory entries. Stop all writers before apply.
+
+The authorized operator can inspect the configured path with:
+
+```bash
+APP_ENV=production .venv/bin/python -B migrate_production_client_ids.py --target "$CRM_MEMORY_PATH"
+```
+
+Inspection creates no lock, backup, or replacement file. It reports only
+`total`, `valid`, `missing`, `malformed`, and `duplicate`. A valid
+inspection exits zero, including when IDs are missing. Invalid identities
+return counts with a failing status. Target, XML, and I/O failures return a
+fixed error category and a failing status.
+
+After inspection and operator approval, append `--apply`. Apply takes the
+shared lock and repeats validation. It supports XML 1.0 encoded as UTF-8 with
+an optional BOM. The root must be unnamespaced `memory`. The tool considers
+unnamespaced `client` elements under direct unnamespaced `clients` sections,
+including multiple sections. Other elements remain untouched. DTDs, entity
+declarations, unsupported encodings, and ambiguous offsets are rejected.
+The tool reparses the output and proves that removing only the new ID
+attributes recovers the exact original bytes. This byte preservation applies
+to migration. Ordinary CRM writes use their existing serializers.
+
+A valid no-op takes the lock and creates no backup or replacement. Before
+changing XML, apply creates and verifies a private
+`.crm-identity-backup-*.xml` file beside the store and syncs the directory.
+It syncs the private replacement file before atomically replacing XML,
+syncs the directory again, and checks the persisted bytes under the lock.
+Successful apply reports the post-migration counts. Keep verified backups
+private and outside Git.
+
+`pre_replacement_failed_original_verified` means the locked original bytes
+were verified unchanged after the failure. Other rejected preflight or input
+checks should be corrected and inspected again before a new apply.
+`post_replacement_uncertain` or `replacement_outcome_uncertain` requires
+keeping writers stopped and independently inspecting the current XML and
+backup before deciding how to recover. The tool does not retry or restore a
+backup. Restore only with separate authorization and after accounting for
+any later legitimate writes. Verify final counts and data integrity before
+restarting writers.
 
 Development and testing can generate drafts, while SMTP delivery is available
 only in production. An Owner must use `/send_last_email` to preview the exact

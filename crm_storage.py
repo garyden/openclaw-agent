@@ -20,6 +20,18 @@ LOCK_SUFFIX = '.crm-lock'
 LOCK_TIMEOUT_SECONDS = 5.0
 
 
+class ReplacementDurabilityError(OSError):
+    """Replacement succeeded but directory durability could not be verified."""
+
+
+def sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def memory_write_transaction(path: Path, *, create_parent=False):
     """Lock an already validated, canonical CRM path until the writer finishes."""
@@ -89,12 +101,15 @@ def create_memory_file(path: Path) -> bool:
                         create=True)
 
 
-def write_memory(path: Path, content: bytes, *, production=False, create=False) -> bool:
+def write_memory(path: Path, content: bytes, *, production=False, create=False, durable=False) -> bool:
     """Atomically persist XML while the caller holds its write lock."""
     with tempfile.NamedTemporaryFile('wb', delete=False, dir=path.parent) as output:
         temporary = Path(output.name)
         try:
             output.write(content)
+            if durable:
+                output.flush()
+                os.fsync(output.fileno())
             output.close()
             if production:
                 validate_production_memory(path)
@@ -105,6 +120,11 @@ def write_memory(path: Path, content: bytes, *, production=False, create=False) 
                     return False
             else:
                 os.replace(temporary, path)
+            if durable:
+                try:
+                    sync_directory(path.parent)
+                except OSError:
+                    raise ReplacementDurabilityError('Could not sync replacement directory') from None
             return True
         finally:
             temporary.unlink(missing_ok=True)
