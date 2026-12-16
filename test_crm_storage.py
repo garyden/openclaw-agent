@@ -70,6 +70,41 @@ class CRMStorageTest(unittest.TestCase):
                                     lambda: b.add_client('Synthetic B'), a, '_load_root')
         self.assertEqual([c['name'] for c in a.list_clients()], ['Synthetic A', 'Synthetic B'])
 
+    def test_conditional_delete_reloads_after_a_cooperating_writer_commits(self):
+        writer, deleter = ClientManager(), ClientManager()
+        writer.add_client('Synthetic Client')
+        approved = deleter.resolve_client_identity('Synthetic Client')
+
+        def delete_stale_snapshot():
+            self.assertFalse(deleter.delete_client_if_unchanged(
+                approved.client_id, approved.fingerprint, may_delete=lambda: True))
+
+        self.run_contending_writers(
+            lambda: writer.update_client('Synthetic Client', notes='Changed under lock'),
+            delete_stale_snapshot, writer, '_load_root',
+        )
+        self.assertEqual(deleter.get_client('Synthetic Client')['notes'], 'Changed under lock')
+
+    def test_conditional_delete_failure_releases_lock_and_success_preserves_other_xml(self):
+        crm = ClientManager()
+        crm.add_client('Synthetic Target')
+        other = crm.add_client('Synthetic Other', notes='Must survive')
+        append_fact('Synthetic fact')
+        approved = crm.resolve_client_identity('Synthetic Target')
+        other_identity = crm.resolve_client_identity('Synthetic Other')
+        original = self.path.read_bytes()
+        with patch.object(storage.os, 'replace', side_effect=OSError('Synthetic replacement failure')):
+            with self.assertRaises(OSError):
+                crm.delete_client_if_unchanged(approved.client_id, approved.fingerprint,
+                                               may_delete=lambda: True)
+        self.assertEqual(self.path.read_bytes(), original)
+        with patch.object(storage, 'LOCK_TIMEOUT_SECONDS', 0):
+            self.assertTrue(crm.delete_client_if_unchanged(
+                approved.client_id, approved.fingerprint, may_delete=lambda: True))
+        self.assertEqual(crm.list_clients(), [other])
+        self.assertEqual(crm.resolve_client_identity('Synthetic Other'), other_identity)
+        self.assertEqual(ET.parse(self.path).findtext('facts/fact'), 'Synthetic fact')
+
     def test_single_and_batch_creation_share_uuid_collision_checks(self):
         crm = ClientManager()
         other = ClientManager()

@@ -2,6 +2,9 @@
 from copy import deepcopy
 from datetime import date, datetime, timezone
 from pathlib import Path
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 import tempfile
 import json
@@ -44,7 +47,8 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                         patch('bot.TOKEN', '123456:synthetic-token'), patch('bot.crm', self.crm),
                         patch('bot.natural_crm', self.handler), patch('bot.voice_draft_diagnostics', self.probe),
                         patch('bot.pending_tours', set()),
-                        patch('bot.pending_email_drafts', {}), patch('bot.register_automatic_daily_brief'),
+                        patch('bot.pending_email_drafts', {}), patch('bot.pending_deletions', {}),
+                        patch('bot.register_automatic_daily_brief'),
                         patch('daily_brief.application_today', return_value=TODAY)]
         for patcher in self.patches:
             patcher.start()
@@ -57,7 +61,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
             patcher = patch(target, side_effect=AssertionError('Unexpected fallback or external operation'))
             self.forbidden.append(patcher.start())
             self.addCleanup(patcher.stop)
-        for method in ['_save_tree', 'update_client', 'delete_client', 'add_client']:
+        for method in ['_save_tree', 'update_client', 'delete_client', 'delete_client_if_unchanged', 'add_client']:
             patcher = patch.object(self.crm, method, side_effect=AssertionError('Read-only dispatch wrote CRM'))
             self.forbidden.append(patcher.start())
             self.addCleanup(patcher.stop)
@@ -156,8 +160,8 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
             ('confirm_client_action', bot.confirm_client_action_command, 'pending_client_actions', 8,
              {'kind': 'update_client', 'client_name': 'Synthetic Client', 'fields_text': 'status=paused'},
              'Client updated from voice', ['paused']),
-            ('confirm_delete_client', bot.confirm_delete_client_command, 'pending_client_actions', 7,
-             {'kind': 'delete_client', 'client_name': 'Synthetic Client'},
+            ('confirm_delete_client', bot.confirm_delete_client_command, 'pending_deletions', 7,
+             None,
              'Client deleted', []),
             ('confirm_import_clients', bot.confirm_import_clients_command, 'pending_client_imports', 7,
              {'status': 'ready_for_confirmation', 'preview': {'ready': [{'name': 'Synthetic Import'}]}},
@@ -170,9 +174,13 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                 crm.add_client('Synthetic Client', status='active')
                 before_xml = path.read_bytes()
                 key = (user, 70)
+                if state_name == 'pending_deletions':
+                    identity = crm.resolve_client_identity('Synthetic Client')
+                    record = bot.PendingDeletion('token', *key, identity.client_id, identity.fingerprint,
+                                                 identity.display_name, 0, float('inf'), armed=True)
                 pending = {key: record}
                 before_pending = deepcopy(pending)
-                text = f'/{command}'
+                text = f'/{command}' + (' token' if state_name == 'pending_deletions' else '')
                 with (patch.object(bot, state_name, pending),
                       patch.object(bot, 'crm', crm),
                       patch.object(crm, '_save_tree', wraps=crm._save_tree) as save,
@@ -187,7 +195,8 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                         )), None)
                         lookup.assert_not_called()
                     self.assertEqual(await self.dispatch(text, user=9), '')
-                    self.assertIn('waiting for confirmation', await self.dispatch(text, user=user, chat=71))
+                    self.assertIn('No client deletion' if state_name == 'pending_deletions' else 'waiting for confirmation',
+                                  await self.dispatch(text, user=user, chat=71))
                     self.assertEqual(pending, before_pending)
                     self.assertEqual(path.read_bytes(), before_xml)
                     save.assert_not_called()
@@ -197,7 +206,8 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(pending, {})
                     after_xml = path.read_bytes()
                     self.assertNotEqual(before_xml, after_xml)
-                    self.assertIn('waiting for confirmation', await self.dispatch(text, user=user))
+                    self.assertIn('No client deletion' if state_name == 'pending_deletions' else 'waiting for confirmation',
+                                  await self.dispatch(text, user=user))
                     self.assertEqual(path.read_bytes(), after_xml)
                     save.assert_called_once()
 
@@ -207,8 +217,8 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
         cases = (
             ('cancel_client_action', 'pending_client_actions', 8,
              {'kind': 'update_client'}, 'Client update canceled', 'No client update'),
-            ('cancel_delete_client', 'pending_client_actions', 7,
-             {'kind': 'delete_client'}, 'Client deletion canceled', 'No client deletion'),
+            ('cancel_delete_client', 'pending_deletions', 7,
+             bot.PendingDeletion('token', 7, 70, 'synthetic-id', 'snapshot', 'Synthetic', 0, float('inf')), 'Client deletion canceled', 'No client deletion'),
             ('cancel_import_clients', 'pending_client_imports', 7,
              {'status': 'ready_for_confirmation'}, 'Client import canceled', 'no pending client import'),
             ('cancel_email', 'pending_email_drafts', 8,
@@ -221,7 +231,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                 key = (user, 70)
                 pending = {key} if state_name == 'pending_tours' else {key: record}
                 before = deepcopy(pending)
-                text = f'/{command}'
+                text = f'/{command}' + (' token' if state_name == 'pending_deletions' else '')
                 with (patch.object(bot, state_name, pending),
                       patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8',
                                                 'TELEGRAM_ALLOWED_CHAT_IDS': '70,71'})):
@@ -359,8 +369,8 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
         denial = '您没有删除客户的权限。 / You don\'t have permission to delete clients.'
         with (patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}),
               patch('bot.pending_client_actions') as pending,
-              patch.object(self.crm, 'get_client') as get,
-              patch.object(self.crm, 'list_clients') as clients):
+              patch.object(self.crm, 'resolve_client_identity') as resolve,
+              patch.object(self.crm, 'delete_client_if_unchanged') as delete):
             for command in commands:
                 with self.subTest(command=command):
                     self.assertEqual(await self.dispatch(command, user=8), denial)
@@ -369,29 +379,29 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                                      {'user': 8, 'is_bot': True}, {'user': 8, 'edited': True}):
                         self.assertEqual(await self.dispatch(command, **identity), '')
             self.assertEqual(pending.mock_calls, [])
-            get.assert_not_called()
-            clients.assert_not_called()
+            resolve.assert_not_called()
+            delete.assert_not_called()
 
     async def test_chinese_voice_deletion_preview_and_denial(self):
         denial = '您没有删除客户的权限。 / You don\'t have permission to delete clients.'
         phrases = ('请去掉客户 John Smith', '请去掉 John Smith 这个客户', '请移除客户 John Smith')
         audio = SimpleNamespace(download_to_drive=AsyncMock())
         with (patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}),
-              patch('bot.pending_client_actions', {}) as pending,
+              patch('bot.pending_deletions', {}) as pending,
               patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=audio)) as download,
               patch('bot.transcribe_voice_file') as transcribe,
               patch('bot.extract_voice_intent_with_openai', return_value={'intent': 'unknown'}) as extract,
               patch('bot.extract_voice_client_update_with_openai', return_value=None),
-              patch.object(self.crm, 'get_client', wraps=self.crm.get_client) as get,
-              patch.object(self.crm, 'list_clients', wraps=self.crm.list_clients) as clients):
+              patch.object(self.crm, 'resolve_client_identity', wraps=self.crm.resolve_client_identity) as resolve,
+              patch.object(self.crm, 'delete_client_if_unchanged') as delete):
             for phrase in phrases:
                 with self.subTest(phrase=phrase):
                     transcribe.return_value = phrase
                     self.assertEqual(await self.dispatch(None, user=8, voice=True), denial)
                     self.reply.assert_awaited_once_with(denial)
                     self.assertEqual(pending, {})
-                    get.assert_not_called()
-                    clients.assert_not_called()
+                    resolve.assert_not_called()
+                    delete.assert_not_called()
 
             extract.return_value = {'intent': 'delete_client', 'client_name': 'John Smith',
                                     'capability': 'client.delete'}
@@ -405,12 +415,12 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
             for identity in ({'user': 9}, {'user': 8, 'chat': 71}, {'user': None}, {'user': 8, 'is_bot': True}):
                 self.assertEqual(await self.dispatch(None, voice=True, **identity), '')
             download.assert_not_awaited()
-            get.assert_not_called()
-            clients.assert_not_called()
+            resolve.assert_not_called()
+            delete.assert_not_called()
 
             transcribe.return_value = phrases[0]
             self.assertIn('/confirm_delete_client', await self.dispatch(None, voice=True))
-            self.assertEqual(pending[(7, 70)], {'kind': 'delete_client', 'client_name': 'John Smith'})
+            self.assertEqual(pending[(7, 70)].display_name, 'John Smith')
 
     async def test_delegated_deletion_is_scoped_revocable_and_preserves_owner_only_routes(self):
         import bot
@@ -420,7 +430,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
         crm.add_client('Synthetic Client')
         before = path.read_bytes()
         denial = "您没有删除客户的权限。 / You don't have permission to delete clients."
-        with (patch('bot.crm', crm), patch('bot.pending_client_actions', {}) as pending,
+        with (patch('bot.crm', crm), patch('bot.pending_deletions', {}) as pending,
               patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8',
                                         'TELEGRAM_CLIENT_DELETE_USER_IDS': '8',
                                         'TELEGRAM_ALLOWED_CHAT_IDS': '70,71'}),
@@ -437,28 +447,218 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.dispatch(request, user=8), f'我收到了：{request}')
 
             self.assertIn('/confirm_delete_client', await self.dispatch(None, user=8, voice=True))
-            preview = deepcopy(pending)
-            self.assertIn('No client deletion', await self.dispatch('/confirm_delete_client', user=7))
-            self.assertIn('No client deletion', await self.dispatch('/confirm_delete_client', user=8, chat=71))
-            for command in ('/delete_client Synthetic Client', '/confirm_delete_client', '/cancel_delete_client'):
+            token = pending[(8, 70)].request_id
+            confirm = f'/confirm_delete_client {token}'
+            cancel = f'/cancel_delete_client {token}'
+            self.assertIn('No client deletion', await self.dispatch(confirm, user=7))
+            self.assertIn('No client deletion', await self.dispatch(confirm, user=8, chat=71))
+            for command in ('/delete_client Synthetic Client', confirm, cancel):
                 self.assertEqual(await self.dispatch(command, user=8, edited=True), '')
             with (patch.dict('os.environ', {'TELEGRAM_CLIENT_DELETE_USER_IDS': ''}),
-                  patch.object(crm, 'get_client') as get,
-                  patch.object(crm, 'delete_client') as delete):
-                for command in ('/confirm_delete_client', '/cancel_delete_client'):
+                  patch.object(crm, 'resolve_client_identity') as resolve,
+                  patch.object(crm, 'delete_client_if_unchanged') as delete):
+                for command in (confirm, cancel):
                     self.assertEqual(await self.dispatch(command, user=8), denial)
-                get.assert_not_called()
+                resolve.assert_not_called()
                 delete.assert_not_called()
-            self.assertEqual(pending, preview)
+            self.assertFalse(pending)
+            self.assertIn('No client deletion', await self.dispatch(confirm, user=8))
+            await self.dispatch('/delete_client Synthetic Client', user=8)
+            cancel = f'/cancel_delete_client {pending[(8, 70)].request_id}'
             self.assertEqual(path.read_bytes(), before)
 
-            self.assertIn('Client deletion canceled', await self.dispatch('/cancel_delete_client', user=8))
+            self.assertIn('Client deletion canceled', await self.dispatch(cancel, user=8))
             self.assertEqual(path.read_bytes(), before)
             self.assertIn('/confirm_delete_client',
                           await self.dispatch('/delete_client Synthetic Client', user=8))
-            self.assertIn('Client deleted', await self.dispatch('/confirm_delete_client', user=8))
+            confirm = f'/confirm_delete_client {pending[(8, 70)].request_id}'
+            self.assertIn('Client deleted', await self.dispatch(confirm, user=8))
             self.assertEqual(crm.list_clients(), [])
-            self.assertIn('No client deletion', await self.dispatch('/confirm_delete_client', user=8))
+            self.assertIn('No client deletion', await self.dispatch(confirm, user=8))
+
+    async def test_deletion_tokens_expire_and_never_consume_newer_requests(self):
+        import bot
+
+        now = 100
+        with patch('bot.monotonic', side_effect=lambda: now):
+            await self.dispatch('/delete_client John Smith')
+            old = bot.pending_deletions[(7, 70)]
+            await self.dispatch('/delete_client John Lee')
+            current = bot.pending_deletions[(7, 70)]
+            for text in ('/confirm_delete_client', '/cancel_delete_client', '确认',
+                         f'/confirm_delete_client {old.request_id}', f'/cancel_delete_client {old.request_id}'):
+                await self.dispatch(text)
+                self.assertIs(bot.pending_deletions[(7, 70)], current)
+            now = current.expires_at
+            self.assertIn('No client deletion',
+                          await self.dispatch(f'/confirm_delete_client {current.request_id}'))
+            self.assertFalse(bot.pending_deletions)
+
+    async def test_deletion_preparation_rejects_prefix_and_unusable_ids(self):
+        import bot
+        import xml.etree.ElementTree as ET
+
+        path = self.path.with_name('deletion-invalid-identity.xml')
+        crm = ClientManager(path)
+        crm.add_client('Synthetic Client')
+        original = path.read_bytes()
+        with (patch('bot.crm', crm), patch.object(crm, 'delete_client_if_unchanged') as delete,
+              patch.object(crm, 'delete_client') as legacy):
+            await self.dispatch('/delete_client Synthetic Client')
+            self.assertIn('No exact client match', await self.dispatch('/delete_client Synthetic'))
+            self.assertFalse(bot.pending_deletions)
+            for scenario in ('missing', 'malformed', 'duplicate'):
+                with self.subTest(scenario=scenario):
+                    root = ET.fromstring(original)
+                    client = root.find('clients/client')
+                    if scenario == 'missing':
+                        del client.attrib['id']
+                    elif scenario == 'malformed':
+                        client.set('id', 'invalid')
+                    else:
+                        duplicate = deepcopy(client)
+                        duplicate.find('name').text = 'Synthetic Duplicate'
+                        root.find('clients').append(duplicate)
+                    invalid = ET.tostring(root)
+                    path.write_bytes(invalid)
+                    self.assertIn('Cannot identify a unique client',
+                                  await self.dispatch('/delete_client Synthetic Client'))
+                    self.assertFalse(bot.pending_deletions)
+                    self.assertEqual(path.read_bytes(), invalid)
+            delete.assert_not_called()
+            legacy.assert_not_called()
+
+    async def test_deletion_state_is_process_local_and_leaves_other_workflows_intact(self):
+        import bot
+
+        path = self.path.with_name('isolated-deletion.xml')
+        crm = ClientManager(path)
+        crm.add_client('Synthetic Client')
+        key = (7, 70)
+        actions = {key: {'kind': 'update_client', 'fields_text': 'status=paused'}}
+        imports = {key: {'status': 'awaiting_upload'}}
+        drafts = {key: {'draft': {'subject': 'Synthetic draft'}}}
+        tours = {key}
+        self.handler.pending[key] = {'stage': 'confirm', 'expires': 400}
+        workflows = (actions, imports, drafts, tours, self.handler.pending)
+        before = deepcopy(workflows)
+        with (patch('bot.crm', crm), patch('bot.pending_client_actions', actions),
+              patch('bot.pending_client_imports', imports), patch('bot.pending_email_drafts', drafts),
+              patch('bot.pending_tours', tours),
+              patch.object(crm, 'delete_client', side_effect=AssertionError('Legacy deletion')) as legacy):
+            await self.dispatch('/delete_client Synthetic Client')
+            token = bot.pending_deletions[key].request_id
+            env = {name: os.environ[name] for name in ('PATH', 'HOME', 'TMPDIR') if name in os.environ}
+            env['APP_ENV'] = 'testing'
+            result = subprocess.run([sys.executable, '-B', '-c', """
+from run_safe_tests import install_safety_guard
+install_safety_guard()
+import bot
+assert not bot.pending_deletions
+"""], env=env, capture_output=True, text=True, timeout=8)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('Client deletion canceled', await self.dispatch(f'/cancel_delete_client {token}'))
+            self.assertEqual(workflows, before)
+            await self.dispatch('/delete_client Synthetic Client')
+            token = bot.pending_deletions[key].request_id
+            self.assertIn('Client deleted', await self.dispatch(f'/confirm_delete_client {token}'))
+            self.assertEqual(workflows, before)
+            self.assertFalse(bot.pending_deletions)
+            legacy.assert_not_called()
+
+    async def test_deletion_rechecks_deadline_and_grant_after_entering_storage_lock(self):
+        import bot
+        import client_manager
+        from contextlib import contextmanager
+
+        path = self.path.with_name('deletion-lock.xml')
+        crm = ClientManager(path)
+        crm.add_client('Synthetic Client')
+        original = path.read_bytes()
+        transaction = client_manager.memory_write_transaction
+        for outcome in ('expiry', 'revocation', 'timeout'):
+            with (self.subTest(outcome=outcome), patch('bot.crm', crm),
+                  patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8',
+                                            'TELEGRAM_CLIENT_DELETE_USER_IDS': '8'}),
+                  patch('bot.monotonic', return_value=100) as clock):
+                await self.dispatch('/delete_client Synthetic Client', user=8)
+                request = bot.pending_deletions[(8, 70)]
+                command = f'/confirm_delete_client {request.request_id}'
+
+                @contextmanager
+                def delayed_transaction(path):
+                    if outcome == 'timeout':
+                        raise TimeoutError('Synthetic lock timeout')
+                    with transaction(path):
+                        if outcome == 'expiry':
+                            clock.return_value = request.expires_at
+                        else:
+                            os.environ['TELEGRAM_CLIENT_DELETE_USER_IDS'] = ''
+                        yield
+
+                with patch.object(client_manager, 'memory_write_transaction', delayed_transaction):
+                    reply = await self.dispatch(command, user=8)
+                self.assertIn('Verify the client list' if outcome == 'timeout' else 'Request invalid', reply)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertFalse(bot.pending_deletions)
+                self.assertIn('No client deletion', await self.dispatch(command, user=7))
+
+    async def test_deletion_rejects_modified_renamed_and_recreated_records(self):
+        import bot
+
+        for scenario in ('modified', 'renamed', 'recreated', 'missing', 'duplicate'):
+            with self.subTest(scenario=scenario):
+                path = self.path.with_name(f'deletion-{scenario}.xml')
+                crm = ClientManager(path)
+                crm.add_client('Synthetic Client')
+                with patch('bot.crm', crm):
+                    await self.dispatch('/delete_client Synthetic Client')
+                    request = bot.pending_deletions[(7, 70)]
+                    if scenario == 'modified':
+                        crm.update_client('Synthetic Client', notes='Changed')
+                    elif scenario == 'renamed':
+                        crm.update_client('Synthetic Client', client_name='Renamed Client')
+                    elif scenario == 'duplicate':
+                        import xml.etree.ElementTree as ET
+                        tree = ET.parse(path)
+                        tree.find('clients').append(deepcopy(tree.find('clients/client')))
+                        path.write_bytes(ET.tostring(tree.getroot()))
+                    else:
+                        crm.delete_client('Synthetic Client')
+                        if scenario == 'recreated':
+                            crm.add_client('Synthetic Client')
+                    before = path.read_bytes()
+                    command = f'/confirm_delete_client {request.request_id}'
+                    self.assertIn('Request invalid', await self.dispatch(command))
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertIn('No client deletion', await self.dispatch(command))
+
+    async def test_deletion_storage_or_acknowledgement_failure_cannot_replay(self):
+        import bot
+
+        for failure in ('write', 'acknowledgement'):
+            with self.subTest(failure=failure):
+                path = self.path.with_name(f'deletion-{failure}.xml')
+                crm = ClientManager(path)
+                crm.add_client('Synthetic Client')
+                before = path.read_bytes()
+                with patch('bot.crm', crm):
+                    await self.dispatch('/delete_client Synthetic Client')
+                    request = bot.pending_deletions[(7, 70)]
+                    command = f'/confirm_delete_client {request.request_id}'
+                    if failure == 'write':
+                        with patch.object(crm, '_save_tree', side_effect=OSError('Synthetic write failure')):
+                            self.assertIn('Verify the client list', await self.dispatch(command))
+                        self.assertEqual(path.read_bytes(), before)
+                    else:
+                        self.reply.side_effect = [RuntimeError('Synthetic reply failure'), None]
+                        try:
+                            self.assertIn('Verify the current client list', await self.dispatch(command))
+                        finally:
+                            self.reply.side_effect = None
+                        self.assertIsNone(crm.get_client('Synthetic Client'))
+                    self.assertFalse(bot.pending_deletions)
+                    self.assertIn('No client deletion', await self.dispatch(command))
 
     async def test_direct_deletion_handlers_enforce_production_gate_before_state_access(self):
         import bot
@@ -471,8 +671,8 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                                         'TELEGRAM_CLIENT_DELETE_USER_IDS': '8'}),
               patch('authorization._startup_app_env', 'production'),
               patch('bot.pending_key') as key,
-              patch.object(self.crm, 'get_client') as get,
-              patch.object(self.crm, 'list_clients') as clients):
+              patch.object(self.crm, 'resolve_client_identity') as get,
+              patch.object(self.crm, 'delete_client_if_unchanged') as clients):
             await bot.prepare_delete_client(update, 'Synthetic Client')
             await bot.confirm_delete_client_command(update, None)
             await bot.cancel_delete_client_command(update, None)

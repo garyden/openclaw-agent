@@ -122,8 +122,34 @@ The fingerprint is a snapshot for later validation, with no transaction or
 deletion authorization implied.
 
 Historical UUID uniqueness relies on UUIDv4 randomness. Deleted IDs are not
-retained. C.2 does not authorize delegated deletion. C.3 and independent
-release approval are required before enabling it.
+retained.
+
+### Confirm a client deletion
+
+Users with deletion permission can use `/delete_client <full client name>` or
+a supported voice deletion request. Preparation requires a unique exact name
+match after name normalization and a valid, unique client UUID. Legacy
+records without IDs require controlled backfill before deletion.
+
+Review the displayed client name, then use the exact
+`/confirm_delete_client <request_id>` or `/cancel_delete_client <request_id>`
+command in the preview. The request belongs to the original user and chat,
+expires five minutes after creation, and becomes confirmable after Telegram
+acknowledges the preview. A new deletion request replaces the previous one.
+Restarting the bot clears pending requests.
+
+Confirmation consumes the request before storage work. Inside the shared XML
+write lock, the bot finds the client by UUID, verifies the record fingerprint,
+and rechecks permission and expiry immediately before deletion. Concurrent
+writes made through the same storage lock are visible to this check. If the
+outcome is uncertain, verify the client list before requesting another
+deletion. Configuration changes followed by restart remain the supported
+revocation procedure.
+
+Production delegation remains disabled. Enabling it requires independent
+verification and explicit release approval, an approved Production
+backfill for legacy records, and deployment verification that the
+filesystem and all writers support the shared locking protocol.
 
 Production inspection and apply are disabled in this CLI. A future approved
 Production migration should stop all writers, verify the filesystem and

@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 class ClientIdentity:
     client_id: str
     fingerprint: str
+    display_name: str
 
 
 class ClientIdentityError(ValueError):
@@ -70,7 +71,8 @@ def identity_for(client, counts, *, ancestors=()) -> ClientIdentity:
         space = ancestor.get('{http://www.w3.org/XML/1998/namespace}space')
         if space is not None:
             preserve_space = space != 'default'
-    return ClientIdentity(client_id, record_fingerprint(client, preserve_space=preserve_space))
+    return ClientIdentity(client_id, record_fingerprint(client, preserve_space=preserve_space),
+                          (client.findtext('name') or '').strip())
 
 
 def parse_memory_xml(source) -> ET.ElementTree:

@@ -12,7 +12,10 @@ from crm_logging import (
     log_lifecycle_failure,
 )
 from voice_draft_diagnostics import VoiceDraftDiagnostics, analyze_synthetic_transcript
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time
+from secrets import token_urlsafe
+from xml.etree.ElementTree import ParseError
 from time import monotonic
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from openai import OpenAI
@@ -29,6 +32,7 @@ from town_analyzer import analyze_town, format_town_report
 from report_builder import build_property_town_report
 from pipeline import run_town_pipeline
 from client_manager import ClientManager
+from client_identity import ClientIdentityError
 from client_reference import resolve_client_reference
 from client_importer import (
     build_import_preview,
@@ -90,6 +94,24 @@ pending_email_drafts = {}
 EMAIL_SEND_PREVIEW_TTL_SECONDS = 300
 pending_client_imports = {}
 pending_client_actions = {}
+
+
+@dataclass(frozen=True, repr=False)
+class PendingDeletion:
+    request_id: str
+    user_id: int
+    chat_id: int
+    client_id: str
+    fingerprint: str
+    display_name: str
+    created_at: float
+    expires_at: float
+    armed: bool = False
+
+
+pending_deletions: dict[tuple[int, int], PendingDeletion] = {}
+DELETE_TTL_SECONDS = 300
+
 pending_tours = set()
 natural_crm = NaturalCRM(profile=agent_profile)
 voice_draft_diagnostics = VoiceDraftDiagnostics()
@@ -237,6 +259,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    deletion_help = (
+        "/delete_client Mary Lee or say ‘remove Mary Lee’ by voice.\n"
+        "Use the request-specific confirmation or cancellation command in the preview within five minutes.\n\n"
+        if client_delete_allowed(update) else ""
+    )
     await update.message.reply_text(
         "Here are the main things you can do:\n"
         "Use /tour for a short guided introduction.\n\n"
@@ -255,10 +282,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Voice: get client Mary Lee\n\n"
         "Update client:\n"
         "Voice: update client Mary Lee, status touring, next follow up 2026 July 10\n\n"
-        "Remove client safely (requires deletion permission):\n"
-        "/delete_client Mary Lee\n"
-        "Voice: remove Mary Lee\n"
-        "Then confirm or cancel the deletion preview.\n\n"
+        f"{deletion_help}"
         "Generate birthday email:\n"
         "/generate_birthday_email Mary Lee\n"
         "Voice: generate birthday email for Mary Lee\n\n"
@@ -310,7 +334,7 @@ async def handle_tour_reply(update: Update, user_text: str) -> bool:
             or user_text.strip() not in {'1', '2', '3', '4', '5'} and natural_crm.has_pending_draft(update)):
         return False
 
-    topic = format_tour_topic(user_text)
+    topic = format_tour_topic(user_text, can_delete=client_delete_allowed(update))
     if topic is None:
         await update.message.reply_text(
             "Please reply with a number from 1 to 5, or use /cancel_tour."
@@ -844,102 +868,158 @@ def format_ambiguous_client_reply(client_name: str, resolution: dict) -> str:
     )
 
 
-def format_delete_client_preview(client: dict, heard_name: str = "") -> str:
-    matched = ""
-    actual_name = str(client.get("name") or "").strip()
-    if heard_name and heard_name.casefold() != actual_name.casefold():
-        matched = f'Closest match for "{heard_name}": {actual_name}\n\n'
-    return (
-        f"{matched}Delete this client?\n\n"
-        f"Name: {actual_name}\n"
-        f"Status: {client.get('status', '') or '-'}\n"
-        f"Email: {client.get('email', '') or '-'}\n"
-        f"Phone: {client.get('phone', '') or '-'}\n\n"
-        "No client has been deleted yet.\n"
-        "/confirm_delete_client to delete\n"
-        "/cancel_delete_client to cancel"
-    )
+def invalidate_client_deletion(update: Update) -> None:
+    user = getattr(update, "effective_user", None)
+    chat = getattr(update, "effective_chat", None)
+    if (getattr(update, "message", None) is not None and getattr(user, "is_bot", None) is False
+            and type(getattr(user, "id", None)) is int and type(getattr(chat, "id", None)) is int):
+        pending_deletions.pop((user.id, chat.id), None)
 
 
 async def require_client_delete(update: Update) -> bool:
     if update.message is None:
         return False
-    if has_capability(update, "client.delete"):
+    if client_delete_allowed(update):
         return True
     if crm_authorized(update):
         await update.message.reply_text(DELETE_CLIENT_DENIAL)
     return False
 
 
+def client_delete_allowed(update: Update) -> bool:
+    allowed = has_capability(update, "client.delete")
+    if not allowed:
+        invalidate_client_deletion(update)
+    return allowed
+
+
 async def delete_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await require_client_delete(update):
+    if update.message is None:
         return
-    text = update.message.text or ""
-    parts = text.split(maxsplit=1)
-    if len(parts) < 2:
-        await update.message.reply_text("Usage:\n/delete_client John Smith")
-        return
-    await prepare_delete_client(update, parts[1].strip())
+    parts = (update.message.text or "").split(maxsplit=1)
+    await prepare_delete_client(update, parts[1].strip() if len(parts) == 2 else "")
 
 
 async def prepare_delete_client(update: Update, client_name: str) -> bool:
     if not await require_client_delete(update):
         return True
     key = pending_key(update)
-    if key is None:
-        await update.message.reply_text("Could not identify the current Telegram user.")
-        return True
+    pending_deletions.pop(key, None)
+    now = monotonic()
+    # Requests are inserted in deadline order. Limit cleanup work per request.
+    for _ in range(16):
+        oldest = next(iter(pending_deletions), None)
+        if oldest is None or pending_deletions[oldest].expires_at > now:
+            break
+        del pending_deletions[oldest]
 
-    resolution = resolve_spoken_client(client_name)
-    if resolution["status"] == "ambiguous":
+    if not client_name:
+        await update.message.reply_text("请提供客户全名。 / Use /delete_client <full client name>.")
+        return True
+    try:
+        identity = crm.resolve_client_identity(client_name)
+    except ClientIdentityError:
         await update.message.reply_text(
-            format_ambiguous_client_reply(client_name, resolution)
+            "无法确认唯一客户身份。 / Cannot identify a unique client with a valid ID."
         )
         return True
-    if resolution["status"] == "not_found":
-        await update.message.reply_text(format_client_not_found_reply(client_name))
+    except (OSError, RuntimeError, ConfigurationError, ParseError):
+        log_event("request_failed")
+        await update.message.reply_text("无法读取客户记录。 / Could not read the client record.")
+        return True
+    if identity is None:
+        await update.message.reply_text("未找到完全匹配的客户。 / No exact client match. Use the full name.")
         return True
 
-    client = resolution["client"]
-    pending_client_actions[key] = {
-        "kind": "delete_client",
-        "client_name": client.get("name", ""),
-    }
-    await update.message.reply_text(format_delete_client_preview(client, client_name))
+    created_at = monotonic()
+    request = PendingDeletion(token_urlsafe(16), *key, identity.client_id, identity.fingerprint,
+                              identity.display_name, created_at, created_at + DELETE_TTL_SECONDS)
+    pending_deletions[key] = request
+    delivered = False
+    report_failure = False
+    try:
+        await update.message.reply_text(
+            f"永久删除此客户？ / Permanently delete this client?\n{request.display_name}\n\n"
+            "五分钟内有效。 / Expires in five minutes.\n"
+            f"/confirm_delete_client {request.request_id}\n"
+            f"/cancel_delete_client {request.request_id}"
+        )
+        delivered = True
+    except Exception:
+        log_event("request_failed")
+    finally:
+        if pending_deletions.get(key) is request:
+            allowed = client_delete_allowed(update)
+            if delivered and allowed and monotonic() < request.expires_at:
+                pending_deletions[key] = replace(request, armed=True)
+            else:
+                pending_deletions.pop(key, None)
+                report_failure = not delivered and allowed
+    if report_failure:
+        await update.message.reply_text("删除预览发送失败，请重新请求。 / Preview delivery failed. Start a new request.")
     return True
 
 
-async def confirm_delete_client_command(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-):
+async def match_deletion_request(update: Update, command: str) -> PendingDeletion | None:
     if not await require_client_delete(update):
-        return
+        return None
     key = pending_key(update)
-    action = pending_client_actions.get(key) if key is not None else None
-    if not action or action.get("kind") != "delete_client":
-        await update.message.reply_text("No client deletion is waiting for confirmation.")
+    request = pending_deletions.get(key)
+    if request is not None and monotonic() >= request.expires_at:
+        del pending_deletions[key]
+        request = None
+    parts = (update.message.text or "").split()
+    if len(parts) != 2:
+        await update.message.reply_text(f"请使用预览中的请求编号。 / Use /{command} <request_id>.")
+        return None
+    if (request is None or key != (request.user_id, request.chat_id)
+            or request.request_id != parts[1]):
+        await update.message.reply_text("没有匹配的删除请求。 / No client deletion matches this request.")
+        return None
+    return request
+
+
+async def confirm_delete_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    request = await match_deletion_request(update, "confirm_delete_client")
+    if request is None:
+        return
+    if not request.armed:
+        await update.message.reply_text("请等待删除预览送达。 / Wait for the deletion preview.")
+        return
+    del pending_deletions[(request.user_id, request.chat_id)]
+
+    def may_delete():
+        return client_delete_allowed(update) and monotonic() < request.expires_at
+
+    try:
+        deleted = crm.delete_client_if_unchanged(request.client_id, request.fingerprint,
+                                                 may_delete=may_delete)
+    except ClientIdentityError:
+        deleted = False
+    except Exception:
+        log_event("request_failed")
+        await update.message.reply_text(
+            "请先核对客户列表，再发起新的删除请求。 / Verify the client list before starting a new deletion."
+        )
         return
 
-    client_name = str(action.get("client_name") or "")
-    if not crm.get_client(client_name) or not crm.delete_client(client_name):
-        del pending_client_actions[key]
-        await update.message.reply_text("Client no longer exists. Nothing was deleted.")
-        return
-
-    del pending_client_actions[key]
-    await update.message.reply_text(f"Client deleted: {client_name}")
+    if deleted:
+        try:
+            await update.message.reply_text("客户已删除。 / Client deleted.")
+        except Exception:
+            log_event("request_failed")
+            await update.message.reply_text("请核对客户列表。 / Verify the current client list.")
+    else:
+        await update.message.reply_text(
+            "请求已失效或记录已变化，请重新预览。 / Request invalid or record changed. Start a new preview."
+        )
 
 
 async def cancel_delete_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await require_client_delete(update):
-        return
-    key = pending_key(update)
-    action = pending_client_actions.get(key) if key is not None else None
-    if not action or action.get("kind") != "delete_client":
-        await update.message.reply_text("No client deletion is waiting for confirmation.")
-        return
-    del pending_client_actions[key]
-    await update.message.reply_text("Client deletion canceled. No client was deleted.")
+    request = await match_deletion_request(update, "cancel_delete_client")
+    if request is not None:
+        del pending_deletions[(request.user_id, request.chat_id)]
+        await update.message.reply_text("已取消删除。 / Client deletion canceled.")
 
 
 def transcribe_voice_file(file_path: str) -> str:
@@ -1186,10 +1266,7 @@ async def route_voice_intent(
     if intent == "delete_client":
         if not await require_client_delete(update):
             return True
-        client_name = str(intent_data.get("client_name") or "").strip()
-        if not client_name:
-            return False
-        return await prepare_delete_client(update, client_name)
+        return await prepare_delete_client(update, str(intent_data.get("client_name") or "").strip())
 
     if intent == "generate_birthday_email":
         client_name = str(intent_data.get("client_name") or "").strip()
@@ -1911,7 +1988,9 @@ def main():
             filters=filters.UpdateType.MESSAGE,
         ))
         app.add_handler(CommandHandler("start", crm_user_only(start, command_name="start")))
-        app.add_handler(CommandHandler("help", crm_user_only(help_command, command_name="help")))
+        app.add_handler(CommandHandler(
+            "help", crm_user_only(help_command, command_name="help", on_rejection=invalidate_client_deletion),
+        ))
         app.add_handler(CommandHandler(
             "tour",
             crm_user_only(tour_command, command_name="tour"),
@@ -1948,17 +2027,20 @@ def main():
         app.add_handler(CommandHandler("get_client", crm_user_only(get_client_command, command_name="get_client")))
         app.add_handler(CommandHandler(
             "delete_client",
-            crm_user_only(delete_client_command, command_name="delete_client"),
+            crm_user_only(delete_client_command, command_name="delete_client",
+                          on_rejection=invalidate_client_deletion),
             filters=filters.UpdateType.MESSAGE,
         ))
         app.add_handler(CommandHandler(
             "confirm_delete_client",
-            crm_user_only(confirm_delete_client_command, command_name="confirm_delete_client"),
+            crm_user_only(confirm_delete_client_command, command_name="confirm_delete_client",
+                          on_rejection=invalidate_client_deletion),
             filters=filters.UpdateType.MESSAGE,
         ))
         app.add_handler(CommandHandler(
             "cancel_delete_client",
-            crm_user_only(cancel_delete_client_command, command_name="cancel_delete_client"),
+            crm_user_only(cancel_delete_client_command, command_name="cancel_delete_client",
+                          on_rejection=invalidate_client_deletion),
             filters=filters.UpdateType.MESSAGE,
         ))
         app.add_handler(CommandHandler(
@@ -1991,9 +2073,14 @@ def main():
             crm_user_only(cancel_email_command, command_name="cancel_email"),
             filters=filters.UpdateType.MESSAGE,
         ))
-        app.add_handler(MessageHandler(filters.VOICE, crm_user_only(handle_voice_message)))
+        app.add_handler(MessageHandler(
+            filters.VOICE, crm_user_only(handle_voice_message, on_rejection=invalidate_client_deletion),
+        ))
         app.add_handler(MessageHandler(filters.Document.ALL, owner_only(handle_client_import_document)))
-        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, crm_user_only(handle_message)))
+        app.add_handler(MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            crm_user_only(handle_message, on_rejection=invalidate_client_deletion),
+        ))
 
         register_automatic_daily_brief(app)
         stage = "polling_before_init"

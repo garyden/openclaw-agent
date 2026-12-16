@@ -82,11 +82,13 @@ def log_rejection(category):
         log_event('authorization_' + category)
 
 
-def _guard(callback, *, allow_daily_users, command_name, crm_denial_reply=None):
+def _guard(callback, *, allow_daily_users, command_name, crm_denial_reply=None, on_rejection=None):
     @wraps(callback)
     async def guarded(update, context):
         category = rejection_category(update, allow_daily_users=allow_daily_users)
         if category is not None:
+            if on_rejection is not None:
+                on_rejection(update)
             log_rejection(category)
             # Feedback is opt-in and available only to an authorized CRM user.
             if crm_denial_reply and getattr(update, 'message', None) is not None and crm_authorized(update):
@@ -106,5 +108,5 @@ def owner_only(callback, *, command_name=None, crm_denial_reply=None):
                   crm_denial_reply=crm_denial_reply)
 
 
-def crm_user_only(callback, *, command_name=None):
-    return _guard(callback, allow_daily_users=True, command_name=command_name)
+def crm_user_only(callback, *, command_name=None, on_rejection=None):
+    return _guard(callback, allow_daily_users=True, command_name=command_name, on_rejection=on_rejection)

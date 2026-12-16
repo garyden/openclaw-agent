@@ -18,7 +18,9 @@ class TourTest(unittest.TestCase):
             self.assertIn("another number", topic)
 
         self.assertIn("informational only", format_tour_topic("1"))
-        self.assertIn("requires confirmation", format_tour_topic("2"))
+        self.assertIn("require confirmation", format_tour_topic("2"))
+        self.assertNotIn("/delete_client", format_tour_topic("2"))
+        self.assertIn("/delete_client", format_tour_topic("2", can_delete=True))
         self.assertIn("Nothing is imported until", format_tour_topic("3"))
         self.assertIn("does not send", format_tour_topic("4"))
         self.assertIn("Only /confirm_send_email", format_tour_topic("5"))

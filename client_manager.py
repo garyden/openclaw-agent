@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import re
 import xml.etree.ElementTree as ET
 from difflib import get_close_matches
@@ -359,12 +361,14 @@ class ClientManager:
 
     def get_client_identity(self, client_id: str) -> ClientIdentity | None:
         """Internal lookup by canonical UUIDv4 only, without name fallback."""
+        root = self._load_root()
+        return self._identity_from_match(root, self._match_client_id(root, client_id))
+
+    def _match_client_id(self, root, client_id):
         if not client_id or uuid_key(client_id) != client_id:
             raise ClientIdentityError("Invalid client ID")
-        root = self._load_root()
-        matches = [(parent, client) for parent in root.findall("clients")
-                   for client in parent.findall("client") if uuid_key(client.get("id")) == client_id]
-        return self._identity_from_match(root, matches)
+        return [(parent, client) for parent in root.findall("clients")
+                for client in parent.findall("client") if uuid_key(client.get("id")) == client_id]
 
     def _identity_from_match(self, root, matches) -> ClientIdentity | None:
         if not matches:
@@ -372,6 +376,23 @@ class ClientManager:
         parent, client = matches[0]
         return identity_for(client, client_id_counts(root.findall("clients/client")),
                             ancestors=(root, parent))
+
+    def delete_client_if_unchanged(
+        self, client_id: str, expected_fingerprint: str, *, may_delete: Callable[[], bool],
+    ) -> bool:
+        """Validate and remove the exact approved client under the shared write lock."""
+        with memory_write_transaction(Path(self.xml_path)):
+            root = self._load_root()
+            matches = self._match_client_id(root, client_id)
+            identity = self._identity_from_match(root, matches)
+            if identity is None or identity.fingerprint != expected_fingerprint:
+                return False
+            parent, client = matches[0]
+            if not may_delete():
+                return False
+            parent.remove(client)
+            self._save_root(root)
+            return True
 
     def format_client_report(self, client: Dict[str, Any], lang: str = "en") -> str:
         if not client:

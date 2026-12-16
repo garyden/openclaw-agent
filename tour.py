@@ -20,8 +20,7 @@ TOUR_TOPICS = {
             "Or say by voice:\n"
             '“Get client Mary Lee”\n'
             '“Update client Mary Lee, status touring”\n\n'
-            "Close voice matches require confirmation before an update, and "
-            "client deletion requires deletion permission and always requires confirmation."
+            "Close voice matches require confirmation before an update."
         ),
     },
     "3": {
@@ -70,12 +69,16 @@ def format_tour_menu(agent_name: str = "") -> str:
     )
 
 
-def format_tour_topic(selection: str) -> str | None:
+def format_tour_topic(selection: str, *, can_delete=False) -> str | None:
     topic = TOUR_TOPICS.get(str(selection).strip())
     if topic is None:
         return None
+    deletion = ""
+    if str(selection).strip() == "2" and can_delete:
+        deletion = ("\n\nUse /delete_client with the client's exact full name. "
+                    "The preview has the confirmation and cancellation commands, valid for five minutes.")
     return (
         f"{topic['title']}\n\n"
-        f"{topic['body']}\n\n"
+        f"{topic['body']}{deletion}\n\n"
         "Reply with another number from 1 to 5, or use /cancel_tour."
     )
