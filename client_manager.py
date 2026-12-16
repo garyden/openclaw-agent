@@ -7,6 +7,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app_config import read_app_env, resolve_memory_path, validate_production_memory
+from client_identity import (
+    ClientIdentity, ClientIdentityError, client_id_counts, identity_for, new_client_id,
+    parse_memory_xml, uuid_key,
+)
 from crm_storage import create_memory_file, memory_write_transaction, write_memory
 
 VALID_STATUSES = {
@@ -191,7 +195,8 @@ class ClientManager:
                 "next_followup": next_followup.strip(),
             }
 
-            client_el = ET.SubElement(clients_node, "client")
+            client_id = new_client_id(client_id_counts(root.findall("clients/client")))
+            client_el = ET.SubElement(clients_node, "client", id=client_id)
             self._write_client_fields(client_el, client_data)
             self._save_root(root)
 
@@ -328,13 +333,45 @@ class ClientManager:
                 batch_names.add(name_key)
                 prepared.append(data)
 
+            used_ids = set(client_id_counts(root.findall("clients/client")))
             for data in prepared:
-                client_el = ET.SubElement(clients_node, "client")
+                client_id = new_client_id(used_ids)
+                used_ids.add(client_id)
+                client_el = ET.SubElement(clients_node, "client", id=client_id)
                 self._write_client_fields(client_el, data)
 
             if prepared:
                 self._save_root(root)
             return prepared
+
+    def resolve_client_identity(self, name: str) -> ClientIdentity | None:
+        """Internal lookup by exact normalized name, without prefix fallback."""
+        target = self._normalize_name(name)
+        if not target:
+            return None
+        root = self._load_root()
+        matches = [(parent, client) for parent in root.findall("clients")
+                   for client in parent.findall("client")
+                   if self._normalize_name(client.findtext("name")) == target]
+        if len(matches) > 1:
+            raise ClientIdentityError("Client name is ambiguous")
+        return self._identity_from_match(root, matches)
+
+    def get_client_identity(self, client_id: str) -> ClientIdentity | None:
+        """Internal lookup by canonical UUIDv4 only, without name fallback."""
+        if not client_id or uuid_key(client_id) != client_id:
+            raise ClientIdentityError("Invalid client ID")
+        root = self._load_root()
+        matches = [(parent, client) for parent in root.findall("clients")
+                   for client in parent.findall("client") if uuid_key(client.get("id")) == client_id]
+        return self._identity_from_match(root, matches)
+
+    def _identity_from_match(self, root, matches) -> ClientIdentity | None:
+        if not matches:
+            return None
+        parent, client = matches[0]
+        return identity_for(client, client_id_counts(root.findall("clients/client")),
+                            ancestors=(root, parent))
 
     def format_client_report(self, client: Dict[str, Any], lang: str = "en") -> str:
         if not client:
@@ -427,11 +464,8 @@ class ClientManager:
                 return
 
             try:
-                tree = ET.parse(self.xml_path)
+                tree = parse_memory_xml(self.xml_path)
                 root = tree.getroot()
-
-                if root.tag != "memory":
-                    raise ValueError("Root tag must be <memory>")
 
                 changed = False
                 for section in ("properties", "towns", "clients"):
@@ -448,8 +482,7 @@ class ClientManager:
     def _load_root(self) -> ET.Element:
         if self._production:
             validate_production_memory(Path(self.xml_path))
-        tree = ET.parse(self.xml_path)
-        return tree.getroot()
+        return parse_memory_xml(self.xml_path).getroot()
 
     def _save_root(self, root: ET.Element) -> None:
         tree = ET.ElementTree(root)

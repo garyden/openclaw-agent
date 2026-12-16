@@ -82,6 +82,57 @@ Natural-language CRM confirmation still checks its record snapshot separately
 from the locked update, so another writer can change the record between those
 operations.
 
+### Client identity maintenance
+
+New clients and batch imports receive a canonical UUIDv4 in the XML `id`
+attribute. Normal client reports and exports use the existing fields. Updates
+preserve the attribute, and clients with no ID remain usable through existing
+name-based workflows. Internal identity lookup requires a unique exact name
+or a canonical UUID. A missing, malformed, or ambiguous identity cannot be
+used for identity-based operations.
+
+To inspect a non-Production store, pass its explicit path to the maintenance
+CLI. For example, use an existing synthetic fixture in the checkout's
+`memory/` directory:
+
+```bash
+APP_ENV=development .venv/bin/python -B backfill_client_ids.py memory/synthetic.xml
+```
+
+Inspection reports counts only and does not write. Duplicate counts refer to
+records with canonical IDs that share a UUID. Noncanonical IDs are reported
+as malformed. Both modes require a canonical store under the Development
+checkout's `memory/` directory. Testing additionally requires that the
+store be in temporary storage. After inspection, append `--apply` to assign IDs to missing
+records. Apply repeats validation under the shared writer lock and refuses the
+whole operation if any ID is malformed or duplicated. It writes and verifies
+a private, uniquely named `.crm-identity-backup-*.xml` sibling before atomically
+replacing the store. A repeat apply with no missing IDs performs no backup or
+replacement. A handled backup failure removes the unverified backup. A
+verified backup remains available if replacement fails. Restoration is manual.
+Keep backups private and outside Git.
+
+Record fingerprints cover the client XML subtree, including its ID, fields,
+and attributes. They disregard attribute order and formatting whitespace in
+the element-only client container, unless `xml:space` preserves it. Whitespace
+inside fields and mixed content, comments, and processing instructions affect
+the fingerprint. XML parser normalization and a change reverted before a later
+read can yield the same fingerprint.
+The fingerprint is a snapshot for later validation, with no transaction or
+deletion authorization implied.
+
+Historical UUID uniqueness relies on UUIDv4 randomness. Deleted IDs are not
+retained. C.2 does not authorize delegated deletion. C.3 and independent
+release approval are required before enabling it.
+
+Production inspection and apply are disabled in this CLI. A future approved
+Production migration should stop all writers, verify the filesystem and
+locking setup, make and verify a private backup, inspect counts, and use a
+separately reviewed migration entry point. Verify unique IDs, unchanged
+client counts and fields, and representative read-only behavior before
+resuming writers. Coordinate any restore with all writers stopped and account
+for changes accepted after the backup.
+
 Development and testing can generate drafts, while SMTP delivery is available
 only in production. An Owner must use `/send_last_email` to preview the exact
 recipient, subject, and body, then use `/confirm_send_email` in the same chat
