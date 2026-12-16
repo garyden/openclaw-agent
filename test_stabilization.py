@@ -59,10 +59,12 @@ class ConfigurationTest(unittest.TestCase):
             self.assertIn(field, str(caught.exception))
             self.assertNotIn(raw, str(caught.exception))
         with patch('app_config.resolve_memory_path') as resolve:
-            with self.assertRaisesRegex(ConfigurationError, 'must be empty in production'):
-                read_settings({**env, 'APP_ENV': 'production', field: '87654'})
+            with self.assertRaisesRegex(ConfigurationError, 'must be a subset'):
+                read_settings({**env, 'APP_ENV': 'production', field: '12345'})
             resolve.assert_not_called()
             self.assertFalse(read_settings({**env, 'APP_ENV': 'production', field: ''}).client_delete_user_ids)
+            self.assertEqual(read_settings({**env, 'APP_ENV': 'production', field: '87654'}).client_delete_user_ids,
+                             frozenset({87654}))
 
     def test_optional_services_and_secret_repr(self):
         settings = read_settings(ENV)
@@ -101,7 +103,7 @@ class AuthorizationTest(unittest.IsolatedAsyncioTestCase):
         bot = update(8)
         bot.effective_user.is_bot = True
         with (patch.dict(os.environ, env, clear=True),
-              patch('authorization._startup_app_env', None)):
+              patch('authorization._startup_authorization', None)):
             self.assertTrue(has_capability(update(), capability))
             self.assertFalse(has_capability(update(8), capability))
             os.environ[field] = '8'
@@ -119,10 +121,36 @@ class AuthorizationTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(has_capability(update(), capability))
             os.environ[field] = '8'
             self.assertFalse(has_capability(update(8), capability))
-            set_authorization_environment('production')
+            set_authorization_environment('production', frozenset())
             os.environ['APP_ENV'] = 'testing'
-            set_authorization_environment('testing')
+            set_authorization_environment('testing', frozenset({8}))
             self.assertFalse(has_capability(update(8), capability))
+
+    def test_production_deletion_requires_startup_and_current_grants_in_private_chat(self):
+        field = 'TELEGRAM_CLIENT_DELETE_USER_IDS'
+        env = {**ENV, 'APP_ENV': 'production', 'TELEGRAM_ALLOWED_USER_IDS': '8,9', field: '8'}
+        delegate = update(8)
+        delegate.effective_chat.type = 'private'
+        with (patch.dict(os.environ, env, clear=True),
+              patch('authorization._startup_authorization', None)):
+            self.assertFalse(has_capability(delegate, 'client.delete'))
+            set_authorization_environment('production', frozenset({8}))
+            self.assertTrue(has_capability(delegate, 'client.delete'))
+            os.environ[field] = '8,9'
+            set_authorization_environment('production', frozenset({8, 9}))
+            new_user = update(9)
+            new_user.effective_chat.type = 'private'
+            self.assertFalse(has_capability(new_user, 'client.delete'))
+            for chat_type in ('group', 'supergroup', 'channel', None):
+                group = update(8, -100)
+                group.effective_chat.type = chat_type
+                self.assertFalse(has_capability(group, 'client.delete'))
+            self.assertTrue(has_capability(update(7, -100), 'client.delete'))
+            for changes in ({field: '9'}, {field: '8,10'}, {field: 'invalid'},
+                            {'TELEGRAM_ALLOWED_USER_IDS': '9'}, {'TELEGRAM_ALLOWED_CHAT_IDS': '-100'},
+                            {'APP_ENV': 'testing'}):
+                with patch.dict(os.environ, changes):
+                    self.assertFalse(has_capability(delegate, 'client.delete'))
 
     async def test_both_allowlists_required_and_silent_denial(self):
         callback = AsyncMock()
@@ -223,6 +251,7 @@ with patch.object(dotenv, "dotenv_values", side_effect=AssertionError("dotenv lo
             path = Path(directory) / 'memory.xml'
             env = {**ENV, 'APP_ENV': 'testing', 'CRM_MEMORY_PATH': str(path)}
             with (patch.dict(os.environ, env, clear=True),
+                  patch('authorization._startup_authorization', None),
                   patch('bot.load_settings', side_effect=read_settings),
                   patch.object(bot, 'crm'), patch.object(bot, 'TOKEN')):
                 bot.initialize_runtime()

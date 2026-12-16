@@ -134,12 +134,9 @@ def parse_ids(value: str, field: str, *, positive: bool = False) -> frozenset[in
     return ids
 
 
-def read_client_delete_grants(env, crm_users, *, startup_app_env=None) -> frozenset[int]:
+def read_client_delete_grants(env, crm_users) -> frozenset[int]:
     field_name = 'TELEGRAM_CLIENT_DELETE_USER_IDS'
     grants = parse_ids(env.get(field_name, ''), field_name, positive=True)
-    app_env = read_app_env(env)
-    if grants and (app_env == 'production' or startup_app_env == 'production'):
-        raise ConfigurationError(f'{field_name} must be empty in production')
     if not grants.issubset(crm_users):
         raise ConfigurationError(f'{field_name} must be a subset of TELEGRAM_ALLOWED_USER_IDS')
     return grants

@@ -36,14 +36,20 @@ chat. Use private chats for CRM work. Run
 `.venv/bin/python -B bot.py` from the intended checkout once its environment is
 configured. Keep the process environment fixed for the lifetime of the bot.
 
-`TELEGRAM_CLIENT_DELETE_USER_IDS` optionally delegates client deletion in
-Development and Testing. Leave it unset or blank for Owner-only deletion. It
+`TELEGRAM_CLIENT_DELETE_USER_IDS` optionally delegates client deletion. Leave
+it unset or blank for Owner-only deletion. It
 accepts comma-separated positive IDs already listed in
 `TELEGRAM_ALLOWED_USER_IDS`. The grant covers deletion previews, confirmation,
 and cancellation in allowed chats. It grants no administrative access or other
-business permissions. Production requires this setting to be empty during
-Phase 1.4B. To revoke a grant, remove the ID from the bot configuration and
-restart the process. Restarting also clears pending previews.
+business permissions. Production delegates may delete only in allowed private
+chats, and the grant must be present both at startup and at the time of the
+request. Restart the process after adding or revoking a grant. Restarting
+also clears pending previews. When the bot observes that a user has lost
+deletion authorization, it invalidates that user's pending deletion requests
+across chats. An eligible delegate who tries from a group is directed to the
+bot's private chat and keeps any pending private-chat request. A revoke and
+regrant entirely between authorization checks is unobservable. Use a
+configuration change and restart for operational revocation.
 
 All CRM commands and legacy property and memory commands share the selected
 store. Relative `CRM_MEMORY_PATH` overrides in development and testing resolve
@@ -146,10 +152,18 @@ outcome is uncertain, verify the client list before requesting another
 deletion. Configuration changes followed by restart remain the supported
 revocation procedure.
 
-Production delegation remains disabled. Enabling it requires independent
-verification and explicit release approval, an approved Production
-backfill for legacy records, and deployment verification that the
-filesystem and all writers support the shared locking protocol.
+Use the following sequence for a staged Production release:
+
+1. Verify effective ACLs, directory stability, cross-process locking, atomic
+   replacement, and file and directory durability on the deployment host.
+2. Stop the bot and all other XML writers.
+3. Create and verify private backups.
+4. Perform the approved UUID migration and verify data integrity.
+5. Deploy with Production deletion grants empty.
+6. Complete Owner smoke tests using synthetic clients.
+7. Obtain explicit operator approval to enable delegation.
+8. Configure the intended delegate's grant and restart the bot.
+9. Perform delegated-user acceptance tests using synthetic clients.
 
 The Development CLI refuses Production. The separately authorized Production
 tool requires `APP_ENV=production`, a configured `CRM_MEMORY_PATH`, and

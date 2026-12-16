@@ -22,7 +22,7 @@ from openai import OpenAI
 
 from app_config import load_settings, read_app_env, ConfigurationError
 from authorization import (
-    allowed_chat, authorized, crm_authorized, crm_user_only, has_capability, owner_only,
+    allowed_chat, authorized, client_delete_rejection, crm_user_only, owner_only,
     set_authorization_environment,
 )
 from natural_crm import NaturalCRM, parse_request as parse_crm_request
@@ -85,8 +85,8 @@ def get_openai_client():
 def initialize_runtime():
     global TOKEN, crm
     settings = load_settings()
-    set_authorization_environment(settings.app_env)
     crm = ClientManager(settings.crm_memory_path)
+    set_authorization_environment(settings.app_env, settings.client_delete_user_ids)
     TOKEN = settings.token
     return settings
 
@@ -145,6 +145,7 @@ VOICE_ROUTER_INTENTS = {
 
 
 DELETE_CLIENT_DENIAL = "您没有删除客户的权限。 / You don't have permission to delete clients."
+DELETE_PRIVATE_CHAT = "请在与机器人的私聊中删除客户。 / Use the bot's private chat to delete clients."
 
 
 def pending_key(update: Update) -> tuple[int, int] | None:
@@ -868,29 +869,35 @@ def format_ambiguous_client_reply(client_name: str, resolution: dict) -> str:
     )
 
 
-def invalidate_client_deletion(update: Update) -> None:
+def observe_client_delete_rejection(update: Update) -> str | None:
+    rejection = client_delete_rejection(update)
     user = getattr(update, "effective_user", None)
     chat = getattr(update, "effective_chat", None)
     if (getattr(update, "message", None) is not None and getattr(user, "is_bot", None) is False
             and type(getattr(user, "id", None)) is int and type(getattr(chat, "id", None)) is int):
-        pending_deletions.pop((user.id, chat.id), None)
+        if rejection in {"owner_not_allowed", "deletion_not_allowed"} and allowed_chat(chat.id):
+            for key in [key for key in pending_deletions if key[0] == user.id]:
+                del pending_deletions[key]
+        elif rejection == "chat_not_allowed":
+            pending_deletions.pop((user.id, chat.id), None)
+    return rejection
 
 
 async def require_client_delete(update: Update) -> bool:
     if update.message is None:
         return False
-    if client_delete_allowed(update):
+    rejection = observe_client_delete_rejection(update)
+    if rejection is None:
         return True
-    if crm_authorized(update):
+    if rejection == "private_chat_required" and update.effective_chat.type in {"group", "supergroup"}:
+        await update.message.reply_text(DELETE_PRIVATE_CHAT)
+    elif rejection in {"deletion_not_allowed", "private_chat_required"}:
         await update.message.reply_text(DELETE_CLIENT_DENIAL)
     return False
 
 
 def client_delete_allowed(update: Update) -> bool:
-    allowed = has_capability(update, "client.delete")
-    if not allowed:
-        invalidate_client_deletion(update)
-    return allowed
+    return observe_client_delete_rejection(update) is None
 
 
 async def delete_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1989,7 +1996,7 @@ def main():
         ))
         app.add_handler(CommandHandler("start", crm_user_only(start, command_name="start")))
         app.add_handler(CommandHandler(
-            "help", crm_user_only(help_command, command_name="help", on_rejection=invalidate_client_deletion),
+            "help", crm_user_only(help_command, command_name="help", on_rejection=observe_client_delete_rejection),
         ))
         app.add_handler(CommandHandler(
             "tour",
@@ -2028,19 +2035,19 @@ def main():
         app.add_handler(CommandHandler(
             "delete_client",
             crm_user_only(delete_client_command, command_name="delete_client",
-                          on_rejection=invalidate_client_deletion),
+                          on_rejection=observe_client_delete_rejection),
             filters=filters.UpdateType.MESSAGE,
         ))
         app.add_handler(CommandHandler(
             "confirm_delete_client",
             crm_user_only(confirm_delete_client_command, command_name="confirm_delete_client",
-                          on_rejection=invalidate_client_deletion),
+                          on_rejection=observe_client_delete_rejection),
             filters=filters.UpdateType.MESSAGE,
         ))
         app.add_handler(CommandHandler(
             "cancel_delete_client",
             crm_user_only(cancel_delete_client_command, command_name="cancel_delete_client",
-                          on_rejection=invalidate_client_deletion),
+                          on_rejection=observe_client_delete_rejection),
             filters=filters.UpdateType.MESSAGE,
         ))
         app.add_handler(CommandHandler(
@@ -2074,12 +2081,12 @@ def main():
             filters=filters.UpdateType.MESSAGE,
         ))
         app.add_handler(MessageHandler(
-            filters.VOICE, crm_user_only(handle_voice_message, on_rejection=invalidate_client_deletion),
+            filters.VOICE, crm_user_only(handle_voice_message, on_rejection=observe_client_delete_rejection),
         ))
         app.add_handler(MessageHandler(filters.Document.ALL, owner_only(handle_client_import_document)))
         app.add_handler(MessageHandler(
             filters.TEXT & ~filters.COMMAND,
-            crm_user_only(handle_message, on_rejection=invalidate_client_deletion),
+            crm_user_only(handle_message, on_rejection=observe_client_delete_rejection),
         ))
 
         register_automatic_daily_brief(app)

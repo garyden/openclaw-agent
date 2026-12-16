@@ -1,4 +1,6 @@
 """Exercise real PTB filters/Application.process_update offline, with temporary CRM."""
+import asyncio
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -11,7 +13,7 @@ import json
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from telegram import CallbackQuery, Chat, Message, MessageEntity, Update, User, Voice
+from telegram import CallbackQuery, Chat, Document, Message, MessageEntity, Update, User, Voice
 from telegram.ext import Application, ApplicationBuilder, CommandHandler, ExtBot, filters
 
 from client_manager import ClientManager
@@ -28,6 +30,7 @@ OVERDUE_VARIANTS = ['哪些客户过期了', '哪些客户已经过期', '哪些
 class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         import bot
+        self.initialize_runtime = bot.initialize_runtime
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / 'memory.xml'
@@ -87,14 +90,15 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
         for mocked in self.forbidden:
             mocked.assert_not_called()
 
-    async def dispatch(self, text, user=7, chat=70, voice=False, edited=False, is_bot=False):
+    async def dispatch(self, text, user=7, chat=70, voice=False, edited=False, is_bot=False,
+                       chat_type=Chat.PRIVATE, document=None):
         self.number += 1
         self.reply.reset_mock()
         entities = [MessageEntity(MessageEntity.BOT_COMMAND, 0, len(text.split()[0]))] if text and text.startswith('/') else None
         message = Message(message_id=self.number, date=datetime(2026, 11, 14, tzinfo=timezone.utc),
-                          chat=Chat(chat, Chat.PRIVATE),
+                          chat=Chat(chat, chat_type),
                           from_user=User(user, 'Synthetic User', is_bot) if user is not None else None,
-                          text=text, entities=entities,
+                          text=text, entities=entities, document=document,
                           voice=Voice('synthetic-audio', 'synthetic-unique', 1) if voice else None)
         message.set_bot(self.app.bot)
         update = Update(self.number, edited_message=message) if edited else Update(self.number, message=message)
@@ -660,7 +664,258 @@ assert not bot.pending_deletions
                     self.assertFalse(bot.pending_deletions)
                     self.assertIn('No client deletion', await self.dispatch(command))
 
-    async def test_direct_deletion_handlers_enforce_production_gate_before_state_access(self):
+    async def test_production_delegation_requires_startup_grant_and_private_chat(self):
+        import bot
+
+        path = self.path.with_name('synthetic-production-delegation.xml')
+        manager = ClientManager(path)
+        manager.add_client('Synthetic Delegate Target')
+        before = path.read_bytes()
+        field = 'TELEGRAM_CLIENT_DELETE_USER_IDS'
+        with (patch.dict('os.environ', {'APP_ENV': 'production', 'CRM_MEMORY_PATH': str(path),
+                                        'TELEGRAM_BOT_TOKEN': '123456:synthetic-token',
+                                        'TELEGRAM_ALLOWED_USER_IDS': '8,9',
+                                        'TELEGRAM_ALLOWED_CHAT_IDS': '70,-100', field: '8'}),
+              patch('authorization._startup_authorization', None),
+              patch('bot.crm'), patch('bot.TOKEN')):
+            self.initialize_runtime()
+            denial = "您没有删除客户的权限。 / You don't have permission to delete clients."
+            with patch.dict('os.environ', {field: '8,9'}):
+                self.assertEqual(await self.dispatch('/delete_client Synthetic Delegate Target', user=9),
+                                 denial)
+            self.assertEqual(await self.dispatch('/delete_client Synthetic Delegate Target', user=8,
+                                                 chat=-100, chat_type=Chat.GROUP), bot.DELETE_PRIVATE_CHAT)
+            self.assertIn('/confirm_delete_client',
+                          await self.dispatch('/delete_client Synthetic Delegate Target',
+                                              chat=-100, chat_type=Chat.GROUP))
+            for command in ('/client_import_template', '/import_clients', '/send_last_email',
+                            '/confirm_send_email', '/diagnose_voice_draft'):
+                self.assertEqual(await self.dispatch(command, user=8), '')
+            self.assertIn('/confirm_delete_client',
+                          await self.dispatch('/delete_client Synthetic Delegate Target', user=8))
+            token = bot.pending_deletions[(8, 70)].request_id
+            command = f'/confirm_delete_client {token}'
+            self.assertEqual(await self.dispatch(command, user=8, edited=True), '')
+            with patch.dict('os.environ', {field: ''}):
+                self.assertEqual(await self.dispatch(command, user=8), denial)
+            self.assertIn('No client deletion', await self.dispatch(command, user=8))
+            self.assertEqual(path.read_bytes(), before)
+            with (patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=SimpleNamespace(
+                      download_to_drive=AsyncMock()))),
+                  patch('bot.transcribe_voice_file', return_value='remove Synthetic Delegate Target'),
+                  patch('bot.extract_voice_intent_with_openai',
+                        return_value={'intent': 'delete_client', 'client_name': 'Synthetic Delegate Target'})):
+                self.assertIn('/confirm_delete_client', await self.dispatch(None, user=8, voice=True))
+            token = bot.pending_deletions[(8, 70)].request_id
+            self.assertIn('Client deleted', await self.dispatch(f'/confirm_delete_client {token}', user=8))
+            self.assertIsNone(bot.crm.get_client('Synthetic Delegate Target'))
+
+    async def test_production_group_deletion_feedback_preserves_private_request(self):
+        import bot
+
+        env = {'APP_ENV': 'production', 'TELEGRAM_ALLOWED_USER_IDS': '8',
+               'TELEGRAM_CLIENT_DELETE_USER_IDS': '8', 'TELEGRAM_ALLOWED_CHAT_IDS': '70,-100,-101'}
+        with (patch.dict('os.environ', env),
+              patch('authorization._startup_authorization', ('production', frozenset({8})))):
+            await self.dispatch('/delete_client John Smith', user=8)
+            request = bot.pending_deletions[(8, 70)]
+            with (patch.object(self.crm, 'resolve_client_identity') as resolve,
+                  patch.object(self.crm, 'delete_client_if_unchanged') as delete,
+                  patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=SimpleNamespace(
+                      download_to_drive=AsyncMock()))),
+                  patch('bot.transcribe_voice_file', return_value='remove John Smith'),
+                  patch('bot.extract_voice_intent_with_openai',
+                        return_value={'intent': 'delete_client', 'client_name': 'John Smith'})):
+                for chat, chat_type in ((-100, Chat.GROUP), (-101, Chat.SUPERGROUP)):
+                    for text in ('/delete_client John Smith', f'/confirm_delete_client {request.request_id}',
+                                 f'/cancel_delete_client {request.request_id}'):
+                        reply = await self.dispatch(text, user=8, chat=chat, chat_type=chat_type)
+                        self.assertEqual(reply, "请在与机器人的私聊中删除客户。 / Use the bot's private chat to delete clients.")
+                        self.assertIs(bot.pending_deletions[(8, 70)], request)
+                    self.assertEqual(await self.dispatch(None, user=8, chat=chat, chat_type=chat_type, voice=True),
+                                     bot.DELETE_PRIVATE_CHAT)
+                    self.assertIs(bot.pending_deletions[(8, 70)], request)
+                resolve.assert_not_called()
+                delete.assert_not_called()
+            self.assertIn('Client deletion canceled',
+                          await self.dispatch(f'/cancel_delete_client {request.request_id}', user=8))
+
+    async def test_production_voice_preview_revocation_and_help_visibility(self):
+        import bot
+
+        field = 'TELEGRAM_CLIENT_DELETE_USER_IDS'
+        env = {'APP_ENV': 'production', 'TELEGRAM_ALLOWED_USER_IDS': '8',
+               field: '8', 'TELEGRAM_ALLOWED_CHAT_IDS': '70,-100'}
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def deliver(text):
+            entered.set()
+            await finish.wait()
+
+        with (patch.dict('os.environ', env),
+              patch('authorization._startup_authorization', ('production', frozenset({8})))):
+            for chat, chat_type, visible in ((70, Chat.PRIVATE, True), (-100, Chat.GROUP, False),
+                                             (70, None, False), (70, 'invalid', False)):
+                with self.subTest(chat_type=chat_type):
+                    self.assertEqual('/delete_client' in await self.dispatch(
+                        '/help', user=8, chat=chat, chat_type=chat_type), visible)
+                    await self.dispatch('/tour', user=8, chat=chat, chat_type=chat_type)
+                    self.assertEqual('/delete_client' in await self.dispatch(
+                        '2', user=8, chat=chat, chat_type=chat_type), visible)
+                    await self.dispatch('/cancel_tour', user=8, chat=chat, chat_type=chat_type)
+                    if chat_type in (None, 'invalid'):
+                        with patch.object(self.crm, 'resolve_client_identity') as lookup:
+                            self.assertEqual(await self.dispatch('/delete_client John Smith', user=8,
+                                                                 chat_type=chat_type), bot.DELETE_CLIENT_DENIAL)
+                            lookup.assert_not_called()
+            with (patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=SimpleNamespace(
+                      download_to_drive=AsyncMock()))),
+                  patch('bot.transcribe_voice_file', return_value='remove John Smith'),
+                  patch('bot.extract_voice_intent_with_openai',
+                        return_value={'intent': 'delete_client', 'client_name': 'John Smith'})):
+                self.reply.side_effect = deliver
+                task = asyncio.create_task(self.dispatch(None, user=8, voice=True))
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    request = bot.pending_deletions[(8, 70)]
+                    self.assertFalse(request.armed)
+                    self.assertEqual(request.display_name, 'John Smith')
+                    self.reply.side_effect = None
+                    with patch.dict('os.environ', {field: ''}):
+                        self.assertNotIn('/delete_client', await self.dispatch('/help', user=8))
+                        await self.dispatch('/tour', user=8)
+                        self.assertNotIn('/delete_client', await self.dispatch('2', user=8))
+                    self.assertNotIn((8, 70), bot.pending_deletions)
+                finally:
+                    finish.set()
+                    await asyncio.wait_for(task, 2)
+                self.assertNotIn((8, 70), bot.pending_deletions)
+                self.assertIn('No client deletion', await self.dispatch(
+                    f'/confirm_delete_client {request.request_id}', user=8))
+                self.assertIn('/confirm_delete_client', await self.dispatch(None, user=8, voice=True))
+                self.assertTrue(bot.pending_deletions[(8, 70)].armed)
+
+    async def test_production_rechecks_revocation_inside_storage_transaction(self):
+        import bot
+        import client_manager
+
+        field = 'TELEGRAM_CLIENT_DELETE_USER_IDS'
+        transaction = client_manager.memory_write_transaction
+        with (patch.dict('os.environ', {'APP_ENV': 'production', 'CRM_MEMORY_PATH': str(self.path),
+                                        'TELEGRAM_ALLOWED_USER_IDS': '8', field: '8'}),
+              patch('authorization._startup_authorization', ('production', frozenset({8})))):
+            await self.dispatch('/delete_client John Smith', user=8)
+            token = bot.pending_deletions[(8, 70)].request_id
+            command = f'/confirm_delete_client {token}'
+            crm = ClientManager()
+            entered = []
+
+            @contextmanager
+            def revoke_under_lock(path):
+                with transaction(path):
+                    entered.append(path)
+                    with patch.dict('os.environ', {field: ''}):
+                        yield
+
+            with (patch('bot.crm', crm), patch.object(client_manager, 'memory_write_transaction', revoke_under_lock),
+                  patch.object(crm, '_save_tree') as save):
+                self.assertIn('Request invalid', await self.dispatch(command, user=8))
+                save.assert_not_called()
+            self.assertEqual(entered, [self.path.resolve()])
+            self.assertNotIn((8, 70), bot.pending_deletions)
+            self.assertIn('No client deletion', await self.dispatch(command, user=8))
+
+    async def test_production_import_commands_and_document_upload_remain_owner_only(self):
+        field = 'TELEGRAM_CLIENT_DELETE_USER_IDS'
+        document = Document(file_id='synthetic-file', file_unique_id='synthetic-unique', file_name='clients.xlsx')
+        workbook = SimpleNamespace(download_to_drive=AsyncMock())
+        with (patch.dict('os.environ', {'APP_ENV': 'production', 'TELEGRAM_ALLOWED_USER_IDS': '8', field: '8'}),
+              patch('authorization._startup_authorization', ('production', frozenset({8}))),
+              patch('bot.pending_client_imports', {}) as pending,
+              patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=workbook)) as download,
+              patch('bot.parse_client_workbook', return_value=[]) as parse,
+              patch.object(self.crm, 'add_clients_batch') as persist):
+            await self.dispatch('/import_clients')
+            for command in ('/client_import_template', '/import_clients',
+                            '/confirm_import_clients', '/cancel_import_clients'):
+                self.assertEqual(await self.dispatch(command, user=8), '')
+            self.assertEqual(await self.dispatch(None, user=8, document=document), '')
+            self.assertEqual(pending, {(7, 70): {'status': 'awaiting_upload'}})
+            download.assert_not_awaited()
+            parse.assert_not_called()
+            self.assertIn('Client import preview', await self.dispatch(None, document=document))
+            download.assert_awaited_once()
+            parse.assert_called_once()
+            self.assertIn('No clients were added', await self.dispatch('/cancel_import_clients'))
+            persist.assert_not_called()
+
+    async def test_production_restart_loads_grant_and_legacy_record_is_unmodified(self):
+        import bot
+
+        path = self.path.with_name('synthetic-production-restart.xml')
+        crm = ClientManager(path)
+        crm.add_client('Synthetic Current')
+        crm.add_client('Synthetic Legacy')
+        path.write_bytes(path.read_bytes().replace(
+            f' id="{crm.resolve_client_identity("Synthetic Legacy").client_id}"'.encode(), b'', 1))
+        original = path.read_bytes()
+        field = 'TELEGRAM_CLIENT_DELETE_USER_IDS'
+        env = {'APP_ENV': 'production', 'CRM_MEMORY_PATH': str(path), 'TELEGRAM_ALLOWED_USER_IDS': '8',
+               'TELEGRAM_BOT_TOKEN': '123456:synthetic-token', field: ''}
+        with (patch.dict('os.environ', env), patch('bot.crm'), patch('bot.TOKEN')):
+            with patch('authorization._startup_authorization', None):
+                self.initialize_runtime()
+                os.environ[field] = '8'
+                with patch.object(bot.crm, 'resolve_client_identity') as lookup:
+                    self.assertEqual(await self.dispatch('/delete_client Synthetic Current', user=8),
+                                     bot.DELETE_CLIENT_DENIAL)
+                    lookup.assert_not_called()
+            # Reset the process-local policy and exercise the real startup loader again.
+            with patch('authorization._startup_authorization', None):
+                self.initialize_runtime()
+                with patch.object(bot.crm, 'delete_client_if_unchanged') as delete:
+                    self.assertIn('Cannot identify a unique client',
+                                  await self.dispatch('/delete_client Synthetic Legacy', user=8))
+                    self.assertFalse(bot.pending_deletions)
+                    self.assertIn('/confirm_delete_client',
+                                  await self.dispatch('/delete_client Synthetic Current', user=8))
+                    delete.assert_not_called()
+            self.assertEqual(path.read_bytes(), original)
+
+    async def test_observed_deletion_revocation_invalidates_only_affected_user_across_chats(self):
+        import bot
+
+        field = 'TELEGRAM_CLIENT_DELETE_USER_IDS'
+        env = {'APP_ENV': 'production', 'TELEGRAM_ALLOWED_USER_IDS': '8,9',
+               field: '8,9', 'TELEGRAM_ALLOWED_CHAT_IDS': '70,71,-100'}
+        with (patch.dict('os.environ', env),
+              patch('authorization._startup_authorization', ('production', frozenset({8, 9})))):
+            await self.dispatch('/delete_client John Smith', user=9)
+            unrelated = bot.pending_deletions[(9, 70)]
+            for change in ({field: '9'}, {field: '8,invalid'},
+                           {'TELEGRAM_ALLOWED_USER_IDS': '9', field: '9'}):
+                with self.subTest(change=change):
+                    for chat in (70, 71):
+                        await self.dispatch('/delete_client John Smith', user=8, chat=chat)
+                    requests = [bot.pending_deletions[(8, chat)] for chat in (70, 71)]
+                    cancel = f'/cancel_delete_client {requests[0].request_id}'
+                    with patch.dict('os.environ', change):
+                        self.assertEqual(await self.dispatch(cancel, user=8, chat=-101, chat_type=Chat.GROUP), '')
+                        self.assertEqual(await self.dispatch(cancel, user=8, chat=-100,
+                                                             chat_type=Chat.GROUP, edited=True), '')
+                        self.assertEqual(await self.dispatch(cancel, user=10, chat=-100, chat_type=Chat.GROUP), '')
+                        self.assertEqual([bot.pending_deletions[(8, chat)] for chat in (70, 71)], requests)
+                        expected = '' if 'TELEGRAM_ALLOWED_USER_IDS' in change else bot.DELETE_CLIENT_DENIAL
+                        self.assertEqual(await self.dispatch(cancel, user=8, chat=-100, chat_type=Chat.GROUP),
+                                         expected)
+                    self.assertEqual(bot.pending_deletions, {(9, 70): unrelated})
+                    for request in requests:
+                        reply = await self.dispatch(f'/confirm_delete_client {request.request_id}',
+                                                    user=8, chat=request.chat_id)
+                        self.assertIn('No client deletion', reply)
+
+    async def test_direct_deletion_handlers_reject_grants_added_after_production_startup(self):
         import bot
 
         message = Message(1, datetime(2026, 11, 14, tzinfo=timezone.utc), Chat(70, Chat.PRIVATE),
@@ -669,7 +924,7 @@ assert not bot.pending_deletions
         denial = "您没有删除客户的权限。 / You don't have permission to delete clients."
         with (patch.dict('os.environ', {'APP_ENV': 'testing', 'TELEGRAM_ALLOWED_USER_IDS': '8',
                                         'TELEGRAM_CLIENT_DELETE_USER_IDS': '8'}),
-              patch('authorization._startup_app_env', 'production'),
+              patch('authorization._startup_authorization', ('production', frozenset())),
               patch('bot.pending_key') as key,
               patch.object(self.crm, 'resolve_client_identity') as get,
               patch.object(self.crm, 'delete_client_if_unchanged') as clients):

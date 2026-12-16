@@ -3,17 +3,17 @@ from crm_logging import log_event
 from functools import wraps
 import os
 from time import monotonic
-from app_config import ConfigurationError, parse_ids, read_client_delete_grants
+from app_config import ConfigurationError, parse_ids, read_app_env, read_client_delete_grants
 
 
-_startup_app_env = None
+_startup_authorization: tuple[str, frozenset[int]] | None = None
 
 
-def set_authorization_environment(app_env):
-    """Remember a Production startup even if the process environment later changes."""
-    global _startup_app_env
-    if _startup_app_env != 'production':
-        _startup_app_env = app_env
+def set_authorization_environment(app_env: str, client_delete_user_ids: frozenset[int]) -> None:
+    """Capture validated startup authorization for the lifetime of the process."""
+    global _startup_authorization
+    if _startup_authorization is None:
+        _startup_authorization = (app_env, client_delete_user_ids)
 
 
 def allowed_chat(chat_id) -> bool:
@@ -55,16 +55,33 @@ def crm_authorized(update) -> bool:
     return rejection_category(update, allow_daily_users=True) is None
 
 
-def has_capability(update, capability: str) -> bool:
-    if capability != 'client.delete' or not crm_authorized(update):
-        return False
+def client_delete_rejection(update) -> str | None:
+    baseline = rejection_category(update, allow_daily_users=True)
+    if baseline is not None:
+        return baseline
     try:
+        app_env = read_app_env()
         users = parse_ids(os.getenv('TELEGRAM_ALLOWED_USER_IDS', ''),
                           'TELEGRAM_ALLOWED_USER_IDS', positive=True)
-        grants = read_client_delete_grants(os.environ, users, startup_app_env=_startup_app_env)
+        grants = read_client_delete_grants(os.environ, users)
     except ConfigurationError:
-        return False
-    return authorized(update) or update.effective_user.id in grants
+        return 'deletion_not_allowed'
+    if authorized(update):
+        return None
+    user_id = update.effective_user.id
+    if user_id not in grants:
+        return 'deletion_not_allowed'
+    startup_env, startup_grants = _startup_authorization or (None, frozenset())
+    if app_env == 'production' or startup_env == 'production':
+        if app_env != 'production' or startup_env != 'production' or user_id not in startup_grants:
+            return 'deletion_not_allowed'
+        if getattr(update.effective_chat, 'type', None) != 'private':
+            return 'private_chat_required'
+    return None
+
+
+def has_capability(update, capability: str) -> bool:
+    return capability == 'client.delete' and client_delete_rejection(update) is None
 
 
 # Process-wide, bounded to three categories; never retain identities or request data.
