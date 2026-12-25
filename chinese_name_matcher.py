@@ -40,6 +40,10 @@ def _is_han(character: str) -> bool:
     )
 
 
+def contains_han(name: str) -> bool:
+    return any(map(_is_han, name))
+
+
 def _segments(name: str) -> tuple[tuple[bool, str], ...]:
     return tuple(
         (han, text if han else " ".join(text.casefold().split()))
@@ -58,6 +62,15 @@ def _load_dependencies():
                       neutral_tone_with_five=True, errors=lambda _: [_UNKNOWN_READING])
 
     return OpenCC("t2s").convert, read
+
+
+def dependencies_ready() -> bool:
+    """Probe both bundled dictionaries even when the only comparison is exact."""
+    try:
+        convert, read = _load_dependencies()
+        return convert("測試") == "测试" and "he2" in read("禾")[0]
+    except Exception:
+        return False
 
 
 class _Comparison:

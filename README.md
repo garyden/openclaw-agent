@@ -323,6 +323,23 @@ cleared by a restart. Candidate selection requires a valid unique CRM ID and
 rejects records that were deleted or renamed after the preview. Typed
 `/get_client` keeps its existing matching rules.
 
+For grounded voice names containing Han characters, the bot checks the local
+OpenCC and pypinyin dictionaries and scans the same XML snapshot used for the
+report. It ranks literal exact names first, Simplified/Traditional equivalents
+second, and tone-aware Mandarin homophones third. An exact Chinese report
+requires a complete scan and a single plausible record with a valid, unique
+UUID. An exact spelling alongside a homophone still requires selection in a
+private chat. Mixed names preserve their non-Han segments. Prefix and fuzzy
+suggestions are used only when a complete scan finds no primary match.
+
+The local matcher allows 80 code points per name, 500 candidate rows,
+4,096 distinct Han pronunciation lookups per scan, and eight alternate readings
+per character. It asks for typed lookup if the dependencies fail, the scan
+cannot complete, or the plausible set contains more than three names,
+indistinguishable names, or an invalid identity. It does not truncate those sets
+to fit a preview. The matcher does not send customer lists or pronunciation
+data to providers. Dictionary readings can miss rare or regional pronunciations.
+
 Before rollout, independently review the offline tests. With separate approval,
 use an isolated test bot, disposable synthetic CRM data and consented synthetic
 recordings to verify model access and response metadata. Exercise short Simplified

@@ -73,6 +73,7 @@ def resolve_client_reference(
     *,
     likely_threshold: float = 0.78,
     ambiguity_margin: float = 0.08,
+    candidate_limit: int | None = 3,
 ) -> dict:
     """Resolve a spoken name without silently guessing between close candidates."""
     target = _normalize_name(spoken_name)
@@ -119,7 +120,7 @@ def resolve_client_reference(
         return {
             "status": "ambiguous",
             "client": None,
-            "candidates": close[:3],
+            "candidates": close[:candidate_limit],
             "score": top_score,
         }
 

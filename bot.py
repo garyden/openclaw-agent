@@ -36,6 +36,7 @@ from pipeline import run_town_pipeline
 from client_manager import ClientManager
 from client_identity import ClientIdentityError
 from client_reference import parse_voice_lookup_name, resolve_client_reference, voice_lookup_name_span
+from chinese_name_matcher import MatchResult, contains_han, dependencies_ready, scan_names
 from client_importer import (
     build_import_preview,
     format_import_preview,
@@ -745,6 +746,37 @@ def lookup_name_key(name: str) -> str:
     return " ".join(name.casefold().split())
 
 
+def chinese_lookup_matches(name: str, records: list[dict]) -> list[dict] | None:
+    """Rank every primary match. None means the collision check was incomplete."""
+    results, complete = scan_names(name, (record["name"] for record in records))
+    if not complete:
+        return None
+    ranks = {MatchResult.EXACT: 0, MatchResult.SCRIPT_EQUIVALENT: 1, MatchResult.HOMOPHONE: 2}
+    ranked = sorted(
+        ((ranks[result], record) for record, result in zip(records, results) if result in ranks),
+        key=lambda item: (item[0], lookup_name_key(item[1]["name"]), item[1]["name"]),
+    )
+    return [record for _, record in ranked]
+
+
+def fallback_lookup_matches(name: str, records: list[dict], *, chinese_lookup: bool) -> list[dict]:
+    target = lookup_name_key(name)
+    matches = [record for record in records if lookup_name_key(record["name"]) == target]
+    if not matches:
+        matches = [record for record in records if lookup_name_key(record["name"]).startswith(target + " ")]
+    return matches or resolve_client_reference(
+        name, records, candidate_limit=None if chinese_lookup else 3,
+    )["candidates"]
+
+
+def valid_lookup_choices(choices: list[dict], records: list[dict]) -> bool:
+    return all(
+        record["client_id"] and record["name"].isprintable()
+        and sum(lookup_name_key(item["name"]) == lookup_name_key(record["name"]) for item in records) == 1
+        for record in choices
+    )
+
+
 async def show_voice_client_lookup(update: Update, name: str) -> None:
     if update.message is None or not client_lookup_authorized(update):
         return
@@ -753,19 +785,40 @@ async def show_voice_client_lookup(update: Update, name: str) -> None:
     if private:
         pending_client_lookups.pop(key, None)
 
-    report, records = crm.read_voice_lookup(name)
+    chinese_lookup = contains_han(name)
+    if chinese_lookup:
+        ready = dependencies_ready()
+        if not client_lookup_authorized(update):
+            return
+        if not ready:
+            await update.message.reply_text(VOICE_LOOKUP_GUIDANCE)
+            return
+        report, records = crm.read_voice_lookup(name, include_candidates=True)
+    else:
+        report, records = crm.read_voice_lookup(name)
     if not client_lookup_authorized(update):
         return
+
+    matches = []
+    if chinese_lookup:
+        matches = chinese_lookup_matches(name, records)
+        if not client_lookup_authorized(update):
+            return
+        if matches is None or len(matches) > 3 or not valid_lookup_choices(matches, records):
+            await update.message.reply_text(VOICE_LOOKUP_GUIDANCE)
+            return
+        if len(matches) != 1 or matches[0]["name"] != name:
+            report = None
     if report is not None:
         message = crm.format_client_report(report)
         if client_lookup_authorized(update):
             await update.message.reply_text(message)
         return
-    target = lookup_name_key(name)
-    matches = [record for record in records if lookup_name_key(record["name"]) == target]
     if not matches:
-        matches = [record for record in records if lookup_name_key(record["name"]).startswith(target + " ")]
-    matches = matches or resolve_client_reference(name, records)["candidates"]
+        matches = fallback_lookup_matches(name, records, chinese_lookup=chinese_lookup)
+        if chinese_lookup and (len(matches) > 3 or not valid_lookup_choices(matches, records)):
+            await update.message.reply_text(VOICE_LOOKUP_GUIDANCE)
+            return
     choices = matches[:3]
     if not choices:
         await update.message.reply_text(f"Client not found: {name}")
@@ -774,12 +827,9 @@ async def show_voice_client_lookup(update: Update, name: str) -> None:
         await update.message.reply_text("请在私聊中选择客户。 / Use the bot's private chat to select a client.")
         return
 
-    for record in choices:
-        comparable = lookup_name_key(record["name"])
-        if (not record["client_id"] or not record["name"].isprintable()
-                or sum(lookup_name_key(item["name"]) == comparable for item in records) != 1):
-            await update.message.reply_text(VOICE_LOOKUP_GUIDANCE)
-            return
+    if not chinese_lookup and not valid_lookup_choices(choices, records):
+        await update.message.reply_text(VOICE_LOOKUP_GUIDANCE)
+        return
 
     request = PendingClientLookup(
         token_urlsafe(24), tuple((item["client_id"], item["name"]) for item in choices),

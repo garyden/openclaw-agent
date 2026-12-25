@@ -364,14 +364,17 @@ class ClientManager:
         root = self._load_root()
         return self._identity_from_match(root, self._match_client_id(root, client_id))
 
-    def read_voice_lookup(self, name: str) -> tuple[dict | None, list[dict]]:
-        """Read an exact report or name/identity rows from one XML snapshot."""
+    def read_voice_lookup(self, name: str, *, include_candidates: bool = False) -> tuple[dict | None, list[dict]]:
+        """Read an exact report and optionally name/identity rows from one XML snapshot."""
         records = self._load_root().findall("clients/client")
         key = self._normalize_name(name)
         matching = [record for record in records
                     if self._normalize_name(record.findtext("name")) == key]
+        report = None
         if len(matching) == 1 and (matching[0].findtext("name") or "").strip() == name:
-            return self._element_to_client_dict(matching[0]), []
+            report = self._element_to_client_dict(matching[0])
+            if not include_candidates:
+                return report, []
 
         counts = client_id_counts(records)
         candidates = []
@@ -380,7 +383,7 @@ class ClientManager:
             valid = client_id is not None and uuid_key(client_id) == client_id and counts[client_id] == 1
             candidates.append({"name": (record.findtext("name") or "").strip(),
                                "client_id": client_id if valid else None})
-        return None, candidates
+        return report, candidates
 
     def read_selected_client(self, client_id: str, display_name: str) -> dict | None:
         """Read a selected report by unique canonical UUID and reviewed name only."""

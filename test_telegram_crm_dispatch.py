@@ -138,7 +138,10 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                   patch('bot.extract_voice_intent_with_openai', return_value=intent),
                   patch.object(self.crm, 'read_voice_lookup', return_value=(None, [])) as lookup):
                 self.assertEqual(f'Client not found: {expected}', await self.dispatch(None, voice=True))
-                lookup.assert_called_once_with(expected)
+                if any(ord(char) > 127 for char in expected):
+                    lookup.assert_called_once_with(expected, include_candidates=True)
+                else:
+                    lookup.assert_called_once_with(expected)
 
     async def test_voice_lookup_uncertain_boundaries_require_typed_name(self):
         audio = SimpleNamespace(download_to_drive=AsyncMock())
@@ -177,6 +180,143 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
               patch('bot.transcribe_voice_file', return_value=f'Get client {name}'),
               patch('bot.extract_voice_intent_with_openai', return_value={'intent': 'get_client'})):
             return await self.dispatch(None, voice=True, **kwargs)
+
+    def chinese_lookup_store(self, *names):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'lookup.xml'
+        manager = ClientManager(str(path))
+        for index, name in enumerate(names):
+            manager.add_client(name, email=f'client{index}@example.test')
+        return manager, path
+
+    async def test_chinese_voice_exact_and_single_homophone_share_one_snapshot_policy(self):
+        import bot
+
+        manager, path = self.chinese_lookup_store('林小禾')
+        original = path.read_bytes()
+        with patch('bot.crm', manager):
+            with patch.object(manager, '_load_root', wraps=manager._load_root) as load:
+                self.assertIn('client0@example.test', await self.voice_lookup('林小禾'))
+                load.assert_called_once()
+            self.assertFalse(bot.pending_client_lookups)
+            preview = await self.voice_lookup('林小河')
+            request = bot.pending_client_lookups[(7, 70)]
+            self.assertEqual([name for _, name in request.choices], ['林小禾'])
+            self.assertIn('1. 林小禾', preview)
+            self.assertNotIn('@example.test', preview)
+            self.assertNotIn(request.choices[0][0], preview)
+            command = f'/select_client {request.token} 1'
+            self.assertIn('client0@example.test', await self.dispatch(command))
+            self.assertIn('No active client lookup', await self.dispatch(command))
+        self.assertEqual(path.read_bytes(), original)
+
+    async def test_chinese_voice_primary_collisions_and_ranking(self):
+        import bot
+
+        for names, spoken, expected in (
+            (('林小禾', '林小河'), '林小禾', ['林小禾', '林小河']),
+            (('林小禾', '林小河'), '林小河', ['林小河', '林小禾']),
+            (('測試林明華',), '测试林明华', ['測試林明華']),
+            (('測試林明華', '测试林明华'), '测试林明华', ['测试林明华', '測試林明華']),
+            (('周崇',), '周重', ['周崇']),
+            (('林小禾 Alex Chen',), '林小河 alex chen', ['林小禾 Alex Chen']),
+            (('林小禾 Alex Chen',), '林小禾', ['林小禾 Alex Chen']),
+        ):
+            with self.subTest(spoken=spoken, names=names):
+                manager, path = self.chinese_lookup_store(*names)
+                original = path.read_bytes()
+                with patch('bot.crm', manager):
+                    reply = await self.voice_lookup(spoken)
+                    request = bot.pending_client_lookups[(7, 70)]
+                    self.assertEqual([name for _, name in request.choices], expected)
+                    self.assertNotIn('@example.test', reply)
+                    self.assertIn('lookup canceled', await self.dispatch(f'/cancel_client_lookup {request.token}'))
+                self.assertEqual(path.read_bytes(), original)
+
+    async def test_chinese_voice_different_tones_and_unmatched_latin_do_not_promote(self):
+        import bot
+
+        manager, _ = self.chinese_lookup_store('王', '汪', '林小禾 Alex Carter')
+        with patch('bot.crm', manager):
+            self.assertIn('client0@example.test', await self.voice_lookup('王'))
+            self.assertIn('client1@example.test', await self.voice_lookup('汪'))
+            self.assertIn('Client not found', await self.voice_lookup('林小河 Bob Stone'))
+            self.assertFalse(bot.pending_client_lookups)
+
+    async def test_chinese_voice_rejects_unsafe_collision_sets(self):
+        import bot
+
+        for scenario, names in (
+            ('overflow', ('林小禾', '林小河', '林小何', '林小荷')),
+            ('duplicate', ('林小禾', '林小河')),
+            ('invalid inferred', ('林小禾', '林小河')),
+            ('invalid exact', ('林小禾',)),
+            ('unknown', ('林小禾', '林小𠮷')),
+        ):
+            with self.subTest(scenario=scenario):
+                manager, path = self.chinese_lookup_store(*names)
+                root = ElementTree.fromstring(path.read_bytes())
+                rows = root.findall('clients/client')
+                if scenario == 'duplicate':
+                    rows[-1].find('name').text = names[0]
+                if scenario.startswith('invalid'):
+                    del rows[-1].attrib['id']
+                path.write_bytes(ElementTree.tostring(root))
+                original = path.read_bytes()
+                with patch('bot.crm', manager):
+                    reply = await self.voice_lookup('林小禾')
+                    self.assertIn('full name of one client', reply)
+                    self.assertNotIn('@example.test', reply)
+                    self.assertFalse(bot.pending_client_lookups)
+                self.assertEqual(path.read_bytes(), original)
+
+    async def test_chinese_voice_exact_fails_closed_on_dependency_or_scan_limits(self):
+        import bot
+        from chinese_name_matcher import _load_dependencies
+
+        manager, _ = self.chinese_lookup_store('林小禾')
+        convert, read = _load_dependencies()
+        with patch('bot.crm', manager):
+            for loader in (
+                {'side_effect': ImportError('synthetic dependency load')},
+                {'return_value': (lambda name: name, read)},
+                {'return_value': (convert, lambda _: [['<unknown>5']])},
+            ):
+                with (patch('chinese_name_matcher._load_dependencies', **loader),
+                      patch.object(manager, 'read_voice_lookup') as read_lookup):
+                    self.assertIn('full name of one client', await self.voice_lookup('林小禾'))
+                    read_lookup.assert_not_called()
+            with patch('chinese_name_matcher.MAX_CANDIDATES', 0):
+                self.assertIn('full name of one client', await self.voice_lookup('林小禾'))
+            self.assertFalse(bot.pending_client_lookups)
+
+    async def test_chinese_voice_selection_expiry_revocation_and_stale_identity(self):
+        import bot
+
+        manager, path = self.chinese_lookup_store('林小禾')
+        now = [100]
+        with (patch('bot.crm', manager), patch('bot.monotonic', side_effect=lambda: now[0]),
+              patch.dict(os.environ, {'TELEGRAM_ALLOWED_USER_IDS': '8'})):
+            for scenario in ('expiry', 'revocation', 'stale'):
+                with self.subTest(scenario=scenario):
+                    await self.voice_lookup('林小河', user=8)
+                    request = bot.pending_client_lookups[(8, 70)]
+                    command = f'/select_client {request.token} 1'
+                    if scenario == 'expiry':
+                        now[0] += bot.CLIENT_LOOKUP_TTL_SECONDS
+                    elif scenario == 'revocation':
+                        os.environ['TELEGRAM_ALLOWED_USER_IDS'] = ''
+                        self.assertEqual('', await self.dispatch(command, user=8))
+                        os.environ['TELEGRAM_ALLOWED_USER_IDS'] = '8'
+                    else:
+                        root = ElementTree.fromstring(path.read_bytes())
+                        root.find('clients/client/name').text = '林小何'
+                        path.write_bytes(ElementTree.tostring(root))
+                    original = path.read_bytes()
+                    reply = await self.dispatch(command, user=8)
+                    self.assertIn('record is unavailable or changed' if scenario == 'stale'
+                                  else 'No active client lookup', reply)
+                    self.assertNotIn('@example.test', reply)
+                    self.assertEqual(path.read_bytes(), original)
 
     async def test_voice_lookup_exact_prefix_and_fuzzy_require_correct_disclosure(self):
         import bot
