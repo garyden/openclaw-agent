@@ -307,6 +307,13 @@ voice event categories and the existing restricted synthetic diagnostic metadata
 are logged. Cancellation prevents routing, but provider-side processing may
 continue for audio already submitted.
 
+Read-only voice lookup captures the complete name in supported lookup phrases.
+Compound requests and spaces between consecutive Chinese name segments require
+a typed `/get_client` request. Legitimate names containing connector characters
+such as 和, 与, 與, 及, or 或 can also require typed lookup. The grammar cannot
+recover words that transcription omitted or distinguish every possible list of
+names from one long name.
+
 Before rollout, independently review the offline tests. With separate approval,
 use an isolated test bot, disposable synthetic CRM data and consented synthetic
 recordings to verify model access and response metadata. Exercise short Simplified

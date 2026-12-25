@@ -112,6 +112,63 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
         await self.app.process_update(update)
         return ''.join(call.args[0] for call in self.reply.await_args_list)
 
+    async def test_voice_lookup_preserves_full_transcript_name_span(self):
+        cases = (
+            ('请查一下测试林明华的资料', '林明华', '测试林明华'),
+            ('請查一下測試林明華的資料', '林明華', '測試林明華'),
+            ('请查一下客户测试林明华', '测试林明华', '测试林明华'),
+            ('请查一下林明华的资料', '测试林明华', '林明华'),
+            ('Please look up customer Synthetic Alex Chen.', 'Alex Chen', 'Synthetic Alex Chen'),
+            ('請查看客戶測試 Alex Chen 的資料', 'Alex Chen', '測試 Alex Chen'),
+            ('Get client Test Alex Chen', None, 'Test Alex Chen'),
+            ('Please show me the information for STT Alex Chen.', 'Alex Chen', 'STT Alex Chen'),
+            ('请查找客户，完整姓名是测试林明华。', '林明华', '测试林明华'),
+            ('請查找客戶，完整姓名是測試林明華。', '林明華', '測試林明華'),
+            ('请帮我查一下林小禾的资料', '林小河', '林小禾'),
+            ('請幫我查一下林小禾的資料', '林小河', '林小禾'),
+        )
+        audio = SimpleNamespace(download_to_drive=AsyncMock())
+        for transcript, extracted, expected in cases:
+            intent = {'intent': 'get_client', 'client_name': extracted} if extracted else {'intent': 'unknown'}
+            with (self.subTest(transcript=transcript),
+                  patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=audio)),
+                  patch('bot.transcribe_voice_file', return_value=transcript),
+                  patch('bot.extract_voice_intent_with_openai', return_value=intent),
+                  patch.object(self.crm, 'get_client', return_value=None) as lookup):
+                self.assertEqual(f'Client not found: {expected}', await self.dispatch(None, voice=True))
+                lookup.assert_called_once_with(expected)
+
+    async def test_voice_lookup_uncertain_boundaries_require_typed_name(self):
+        audio = SimpleNamespace(download_to_drive=AsyncMock())
+        for transcript in ('I need something about Alex Chen', 'Get client',
+                           'Get client Alex Chen and Mary Lee', '请查一下测试林明华和林小禾的资料',
+                           '请查一下客户林小河 禾苗的禾', 'Get client Alex Chen, then update the record'):
+            with (self.subTest(transcript=transcript),
+                  patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=audio)),
+                  patch('bot.transcribe_voice_file', return_value=transcript),
+                  patch('bot.extract_voice_intent_with_openai',
+                        return_value={'intent': 'get_client', 'client_name': 'Alex Chen'}),
+                  patch.object(self.crm, 'get_client') as lookup,
+                  patch.object(self.crm, 'list_clients') as candidates):
+                self.assertIn('Please type the full name of one client', await self.dispatch(None, voice=True))
+                lookup.assert_not_called()
+                candidates.assert_not_called()
+
+    async def test_voice_lookup_compounds_and_spaced_han_names_stop_before_intent_routing(self):
+        audio = SimpleNamespace(download_to_drive=AsyncMock())
+        for transcript in ('请查一下客户王小禾然后删除', '請查一下客戶王小禾然後刪除',
+                           '请查一下客户张三 李四', '請查一下客戶張三 李四'):
+            with (self.subTest(transcript=transcript),
+                  patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=audio)),
+                  patch('bot.transcribe_voice_file', return_value=transcript),
+                  patch('bot.extract_voice_intent_with_openai') as extract,
+                  patch.object(self.crm, 'get_client') as lookup,
+                  patch.object(self.crm, 'list_clients') as candidates,
+                  patch.object(self.crm, 'resolve_client_identity') as identity):
+                self.assertIn('Please type the full name of one client', await self.dispatch(None, voice=True))
+                for operation in (extract, lookup, candidates, identity):
+                    operation.assert_not_called()
+
     async def test_disabled_voice_keeps_text_available_and_unknown_users_silent(self):
         with (patch('bot.VOICE_ENABLED', False),
               patch.object(ExtBot, 'get_file', new_callable=AsyncMock) as download,

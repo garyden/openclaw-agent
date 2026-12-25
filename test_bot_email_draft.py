@@ -501,7 +501,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
         extract_update.assert_not_called()
         parse_update.assert_not_called()
 
-    async def test_voice_get_client_missing_name_returns_debug_context(self):
+    async def test_voice_get_client_missing_name_uses_full_transcript_span(self):
         voice = types.SimpleNamespace(file_id="file-1", file_unique_id="voice-1", duration=1, file_size=15)
         update = FakeUpdate(user_id=123, voice=voice)
         intent_data = {"intent": "get_client", "client_name": "", "fields": {}}
@@ -510,18 +510,19 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
             patch("bot.DEBUG", True), patch("bot.authorized", return_value=True),
             patch("bot.transcribe_voice_file", return_value="Get client Alex Chen"),
             patch("bot.extract_voice_intent_with_openai", return_value=intent_data),
+            patch("bot.crm") as crm,
             patch("bot.extract_voice_client_update_with_openai") as extract_update,
             patch("bot.parse_voice_client_update") as parse_update,
         ):
+            crm.get_client.return_value = {"name": "Alex Chen"}
+            crm.format_client_report.return_value = "Client: Alex Chen"
             await handle_voice_message(update, FakeContext())
 
+        crm.get_client.assert_called_once_with("Alex Chen")
         extract_update.assert_not_called()
         parse_update.assert_not_called()
         self.assertEqual(len(update.message.replies), 1)
-        self.assertIn("Client not found: ", update.message.replies[0])
-        self.assertIn("Heard: Get client Alex Chen", update.message.replies[0])
-        self.assertIn("Intent: get_client", update.message.replies[0])
-        self.assertIn('"client_name": ""', update.message.replies[0])
+        self.assertEqual(update.message.replies[0], "Client: Alex Chen")
 
     async def test_voice_without_pending_draft_uses_existing_crm_voice_flow(self):
         voice = types.SimpleNamespace(file_id="file-1", file_unique_id="voice-1", duration=1, file_size=15)
@@ -587,6 +588,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
             handled = await route_voice_intent(
                 update,
                 {"intent": "get_client", "client_name": "Grace Hopper", "fields": {}},
+                "Get client Grace Hopper",
             )
 
         self.assertTrue(handled)

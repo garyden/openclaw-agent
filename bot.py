@@ -35,7 +35,7 @@ from report_builder import build_property_town_report
 from pipeline import run_town_pipeline
 from client_manager import ClientManager
 from client_identity import ClientIdentityError
-from client_reference import resolve_client_reference
+from client_reference import parse_voice_lookup_name, resolve_client_reference, voice_lookup_name_span
 from client_importer import (
     build_import_preview,
     format_import_preview,
@@ -83,6 +83,7 @@ VOICE_ENABLED = True
 VOICE_TRANSCRIPTION_MODEL = "gpt-transcribe"
 voice_slot = asyncio.Lock()
 VOICE_GUIDANCE = "没听清这条语音。请用中文或英文再说一次，也可以输入文字。 / Please try again in Chinese or English, or type your request."
+VOICE_LOOKUP_GUIDANCE = "请输入一位客户的完整姓名。 / Please type the full name of one client using /get_client."
 VOICE_UNAVAILABLE = "语音识别暂时不可用。请稍后重试或输入文字。 / Voice transcription is temporarily unavailable. Please try again later or type your request."
 
 
@@ -1088,6 +1089,8 @@ def extract_voice_intent_with_openai(text: str) -> dict | None:
             "Return only JSON, no markdown. Supported intents: list_clients, "
             "get_client, update_client, delete_client, generate_birthday_email, unknown. "
             "Map remove/delete client requests to delete_client. "
+            "For get_client, copy the complete client name from the transcript verbatim, "
+            "including every prefix and suffix that is part of the name. "
             "Use fields only for update_client. Allowed update fields: status, "
             "notes, next_followup, last_contact, phone, email, budget, areas, "
             "requirements. Normalize obvious dates to YYYY-MM-DD."
@@ -1191,14 +1194,11 @@ async def route_voice_intent(
         return True
 
     if intent == "get_client":
-        client_name = str(intent_data.get("client_name") or "").strip()
+        # The transcript grammar, not the model's proposed name, owns the boundaries.
+        client_name = parse_voice_lookup_name(heard_text)
         if not client_name:
-            if DEBUG and heard_text and authorized(update):
-                await update.message.reply_text(
-                    format_voice_intent_debug_reply(heard_text, intent_data, client_name)
-                )
-                return True
-            return False
+            await update.message.reply_text(VOICE_LOOKUP_GUIDANCE)
+            return True
 
         resolution = resolve_spoken_client(client_name)
         if resolution["status"] == "ambiguous":
@@ -1669,10 +1669,17 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
                     await update.message.reply_text(VOICE_GUIDANCE)
                 return
 
+            lookup_name = parse_voice_lookup_name(text)
+            if lookup_name is None and voice_lookup_name_span(text) is not None:
+                await update.message.reply_text(VOICE_LOOKUP_GUIDANCE)
+                return
+
             log_event("voice_legacy_routed")
             intent_data = extract_voice_intent_with_openai(text)
             if not intent_data or intent_data.get("intent") == "unknown":
                 intent_data = parse_voice_delete_intent(text) or intent_data
+                if (not intent_data or intent_data.get("intent") == "unknown") and lookup_name:
+                    intent_data = {"intent": "get_client"}
             if await route_voice_intent(update, intent_data, text):
                 return
 
