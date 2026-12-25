@@ -1,0 +1,4 @@
+# Qualified wheel hashes for CPython 3.13 on macOS ARM64.
+# Install from the verified local wheelhouse with --no-index --only-binary=:all: --require-hashes.
+OpenCC==1.4.2 --hash=sha256:01674abf96cd6b6358755d692f1d56fde39deb77383a095c23c211cc8502e57f
+pypinyin==0.56.0 --hash=sha256:6b7d286e06e362ad8a099112e0b53ab0159fb9e6239940f50b27b2873eba24fa
