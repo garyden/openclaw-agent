@@ -9,6 +9,7 @@ from app_config import (
     ConfigurationError,
     DEV_MEMORY_PATH,
     load_settings,
+    read_settings,
     resolve_memory_path,
 )
 from client_manager import ClientManager
@@ -223,6 +224,17 @@ class EnvironmentIsolationTest(unittest.TestCase):
                 with self.assertRaisesRegex(ConfigurationError, 'TELEGRAM_BOT_TOKEN'):
                     load_settings()
                 dotenv.assert_not_called()
+
+    def test_voice_settings_are_startup_validated_and_sanitized(self):
+        env = {'APP_ENV': 'testing', 'TELEGRAM_BOT_TOKEN': 'synthetic',
+               'TELEGRAM_OWNER_IDS': '7', 'TELEGRAM_ALLOWED_CHAT_IDS': '70'}
+        self.assertTrue(read_settings(env).voice_enabled)
+        self.assertEqual(read_settings(env).voice_transcription_model, 'gpt-transcribe')
+        self.assertFalse(read_settings({**env, 'VOICE_ENABLED': 'false'}).voice_enabled)
+        for key, value in (('VOICE_TRANSCRIPTION_MODEL', 'whisper-1'), ('VOICE_ENABLED', 'invalid')):
+            with self.subTest(key=key), self.assertRaisesRegex(ConfigurationError, key) as failure:
+                read_settings({**env, key: value})
+            self.assertNotIn(value, str(failure.exception))
 
     def test_dotenv_cannot_select_production(self):
         path = self.root / '.env.development'

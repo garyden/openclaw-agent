@@ -19,6 +19,7 @@ from telegram.ext import Application, ApplicationBuilder, CommandHandler, ExtBot
 from client_manager import ClientManager
 from natural_crm import NaturalCRM, parse_request, draft_name_matches
 from voice_draft_diagnostics import VoiceDraftDiagnostics, analyze_synthetic_transcript
+from voice_transcription import Outcome, TranscriptionRejected
 
 TODAY = date(2026, 11, 14)
 ENV = {'APP_ENV': 'testing', 'TELEGRAM_OWNER_IDS': '7', 'TELEGRAM_ALLOWED_CHAT_IDS': '70'}
@@ -46,10 +47,14 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
         self.handler = NaturalCRM(clock=lambda: 100, today_provider=lambda: TODAY)
         self.probe_time = 100
         self.probe = VoiceDraftDiagnostics(clock=lambda: self.probe_time)
+        async def download_fixture(bot_instance, telegram_file, path):
+            await telegram_file.download_to_drive(path)
+            path.write_bytes(b'synthetic audio')
+
         self.patches = [patch.dict('os.environ', ENV, clear=True), patch('bot.initialize_runtime'),
                         patch('bot.TOKEN', '123456:synthetic-token'), patch('bot.crm', self.crm),
                         patch('bot.natural_crm', self.handler), patch('bot.voice_draft_diagnostics', self.probe),
-                        patch('bot.pending_tours', set()),
+                        patch('bot.pending_tours', set()), patch('bot.download_voice_file', new=download_fixture),
                         patch('bot.pending_email_drafts', {}), patch('bot.pending_deletions', {}),
                         patch('bot.register_automatic_daily_brief'),
                         patch('daily_brief.application_today', return_value=TODAY)]
@@ -99,12 +104,139 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                           chat=Chat(chat, chat_type),
                           from_user=User(user, 'Synthetic User', is_bot) if user is not None else None,
                           text=text, entities=entities, document=document,
-                          voice=Voice('synthetic-audio', 'synthetic-unique', 1) if voice else None)
+                          voice=(voice if isinstance(voice, Voice) else
+                                 Voice('synthetic-audio', 'synthetic-unique', 1, file_size=15) if voice else None))
         message.set_bot(self.app.bot)
         update = Update(self.number, edited_message=message) if edited else Update(self.number, message=message)
         update.set_bot(self.app.bot)
         await self.app.process_update(update)
         return ''.join(call.args[0] for call in self.reply.await_args_list)
+
+    async def test_disabled_voice_keeps_text_available_and_unknown_users_silent(self):
+        with (patch('bot.VOICE_ENABLED', False),
+              patch.object(ExtBot, 'get_file', new_callable=AsyncMock) as download,
+              patch('bot.transcribe_voice_file') as transcribe):
+            self.assertIn('Voice is disabled', await self.dispatch(None, voice=True))
+            self.assertEqual('', await self.dispatch(None, user=98, voice=True))
+            self.assertIn('Dispatch Test Client', await self.dispatch('/list_clients'))
+        download.assert_not_awaited()
+        transcribe.assert_not_awaited()
+
+    async def test_voice_bounds_rejection_before_provider_or_routing(self):
+        with (patch.object(ExtBot, 'get_file', new_callable=AsyncMock) as download,
+              patch('bot.transcribe_voice_file') as transcribe,
+              patch('bot.parse_crm_request') as route):
+            oversized = Voice('synthetic', 'unique', 121, file_size=1)
+            self.assertIn('120 seconds', await self.dispatch(None, voice=oversized))
+            download.assert_not_awaited()
+
+            async def mismatched_download(bot_instance, telegram_file, path):
+                with path.open('wb') as audio:
+                    audio.truncate(10 * 1024 * 1024 + 1)
+                self.audio_path = path
+
+            with patch('bot.download_voice_file', new=mismatched_download):
+                self.assertIn('10 MiB', await self.dispatch(None, voice=True))
+            self.assertFalse(self.audio_path.parent.exists())
+        transcribe.assert_not_awaited()
+        route.assert_not_called()
+
+    async def test_voice_rejection_never_routes_and_cleans_up(self):
+        for outcome in (Outcome.UNSUPPORTED, Outcome.INDETERMINATE, Outcome.MALFORMED, Outcome.UNAVAILABLE):
+            with (self.subTest(outcome=outcome),
+                  patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=SimpleNamespace(download_to_drive=AsyncMock()))),
+                  patch('bot.transcribe_voice_file', side_effect=TranscriptionRejected(outcome)) as transcribe,
+                  patch('bot.parse_crm_request') as parse,
+                  patch('bot.extract_voice_intent_with_openai') as intent,
+                  patch('bot.analyze_synthetic_transcript') as diagnostic,
+                  patch.object(self.crm, 'list_clients') as lookup):
+                self.assertTrue(await self.dispatch(None, voice=True))
+                path = transcribe.await_args.args[0]
+                self.assertFalse(path.parent.exists())
+                for mock in (parse, intent, diagnostic, lookup):
+                    mock.assert_not_called()
+
+    async def test_voice_admission_cancellation_and_post_stt_revocation(self):
+        entered = asyncio.Event()
+        complete = asyncio.Event()
+        paths = []
+
+        async def transcribe(path, **kwargs):
+            paths.append(path)
+            entered.set()
+            await complete.wait()
+            return 'Who should I follow up with today?'
+
+        audio = SimpleNamespace(download_to_drive=AsyncMock())
+        with (patch.dict(os.environ, {'TELEGRAM_ALLOWED_USER_IDS': '8'}),
+              patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=audio)) as download,
+              patch('bot.transcribe_voice_file', side_effect=transcribe),
+              patch('bot.parse_crm_request') as route):
+            first = asyncio.create_task(self.dispatch(None, user=8, voice=True))
+            await asyncio.wait_for(entered.wait(), 2)
+            self.assertTrue(paths[0].is_file())
+            self.assertIn('Another voice message', await self.dispatch(None, voice=True))
+            download.assert_awaited_once()
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            self.assertFalse(paths[0].parent.exists())
+
+            entered.clear()
+            second = asyncio.create_task(self.dispatch(None, user=8, voice=True))
+            await asyncio.wait_for(entered.wait(), 2)
+            os.environ['TELEGRAM_ALLOWED_USER_IDS'] = ''
+            complete.set()
+            self.assertEqual('', await asyncio.wait_for(second, 2))
+            self.assertFalse(paths[1].parent.exists())
+            route.assert_not_called()
+
+    async def test_voice_revocation_during_download_or_before_retry(self):
+        import bot
+
+        for during_download in (True, False):
+            entered = asyncio.Event()
+            complete = asyncio.Event()
+            paths = []
+
+            async def download(bot_instance, telegram_file, path):
+                paths.append(path)
+                path.write_bytes(b'synthetic audio')
+                if during_download:
+                    entered.set()
+                    await complete.wait()
+
+            async def provider(**kwargs):
+                entered.set()
+                await complete.wait()
+                return SimpleNamespace(text='List clients', model_extra={})
+
+            create = AsyncMock(side_effect=provider)
+            sdk = SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=create)),
+                                  close=AsyncMock())
+            sdk.__aenter__ = AsyncMock(return_value=sdk)
+            with (self.subTest(during_download=during_download),
+                  patch.dict(os.environ, {'TELEGRAM_ALLOWED_USER_IDS': '8', 'OPENAI_API_KEY': 'synthetic'}),
+                  patch.object(ExtBot, 'get_file', new_callable=AsyncMock),
+                  patch('bot.download_voice_file', new=download),
+                  patch('voice_transcription.AsyncOpenAI', return_value=sdk) as factory,
+                  patch('bot.parse_crm_request') as route,
+                  patch.object(self.crm, 'list_clients') as lookup):
+                request = asyncio.create_task(self.dispatch(None, user=8, voice=True))
+                await asyncio.wait_for(entered.wait(), 2)
+                os.environ['TELEGRAM_ALLOWED_USER_IDS'] = ''
+                complete.set()
+                self.assertEqual('', await asyncio.wait_for(request, 2))
+                if during_download:
+                    factory.assert_not_called()
+                    create.assert_not_awaited()
+                else:
+                    create.assert_awaited_once()
+                    sdk.close.assert_awaited_once()
+                route.assert_not_called()
+                lookup.assert_not_called()
+                self.assertFalse(bot.voice_slot.locked())
+                self.assertFalse(paths[0].parent.exists())
 
     async def test_daily_user_can_use_onboarding_crm_and_bilingual_voice(self):
         with patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}):
@@ -387,6 +519,8 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
             delete.assert_not_called()
 
     async def test_chinese_voice_deletion_preview_and_denial(self):
+        import bot
+
         denial = '您没有删除客户的权限。 / You don\'t have permission to delete clients.'
         phrases = ('请去掉客户 John Smith', '请去掉 John Smith 这个客户', '请移除客户 John Smith')
         audio = SimpleNamespace(download_to_drive=AsyncMock())
@@ -413,7 +547,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
             extract.return_value = {'intent': 'unknown'}
             for phrase in ('请去掉客户备注', '请移除 John Smith', '请移除客户 John Smith and John Lee'):
                 transcribe.return_value = phrase
-                self.assertEqual(await self.dispatch(None, voice=True), f'Transcription:\n{phrase}')
+                self.assertEqual(await self.dispatch(None, voice=True), bot.VOICE_GUIDANCE)
                 self.assertEqual(pending, {})
             download.reset_mock()
             for identity in ({'user': 9}, {'user': 8, 'chat': 71}, {'user': None}, {'user': 8, 'is_bot': True}):
@@ -947,6 +1081,8 @@ assert not bot.pending_deletions
         self.assertNotIn('Synthetic Private Client', '\n'.join(logs.output))
 
     async def test_daily_user_cannot_dispatch_legacy_property_or_town_requests(self):
+        import bot
+
         requests = (
             '帮我分析这段房屋信息：Synthetic Test Property',
             '分析房子 Synthetic Test Property',
@@ -981,7 +1117,7 @@ assert not bot.pending_deletions
                     with self.subTest(entry='voice', request=request):
                         transcribe.return_value = request
                         reply = await self.dispatch(None, user=8, voice=True)
-                        self.assertIn(reply, ('', f'Transcription:\n{request}'))
+                        self.assertIn(reply, ('', bot.VOICE_GUIDANCE))
 
             append.assert_not_called()
             delete.assert_not_called()
@@ -1180,7 +1316,7 @@ assert not bot.pending_deletions
               patch('bot.transcribe_voice_file', return_value='   '),
               patch('bot.extract_voice_intent_with_openai') as extract,
               self.assertLogs('bot', level='INFO') as logs):
-            self.assertIn('could not recognize any text', await self.dispatch(None, voice=True))
+            self.assertIn('Please try again in Chinese or English', await self.dispatch(None, voice=True))
         extract.assert_not_called()
         self.assertEqual(logs.records[-1].msg, 'voice_empty_transcript')
 
@@ -1190,7 +1326,7 @@ assert not bot.pending_deletions
               patch('natural_crm.build_followup_query', side_effect=RuntimeError('synthetic-private-detail')),
               self.assertLogs('bot', level='INFO') as logs):
             reply = await self.dispatch(None, voice=True)
-        self.assertEqual(reply, 'Could not process the voice message. Please try again.')
+        self.assertIn('Could not process the voice message. Please try again.', reply)
         self.assertEqual(logs.records[-1].msg, 'voice_routing_failed')
         self.assertNotIn('synthetic-private-detail', '\n'.join(logs.output))
 

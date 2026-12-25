@@ -152,6 +152,8 @@ class Settings:
     crm_memory_path: Path = field(repr=False)
     allowed_user_ids: frozenset[int] = field(default_factory=frozenset, repr=False)
     client_delete_user_ids: frozenset[int] = field(default_factory=frozenset, repr=False)
+    voice_transcription_model: str = 'gpt-transcribe'
+    voice_enabled: bool = True
 
 
 def read_settings(environ=None) -> Settings:
@@ -168,6 +170,12 @@ def read_settings(environ=None) -> Settings:
     users = parse_ids(env.get('TELEGRAM_ALLOWED_USER_IDS', ''),
                       'TELEGRAM_ALLOWED_USER_IDS', positive=True)
     delete_users = read_client_delete_grants(env, users)
+    voice_model = env.get('VOICE_TRANSCRIPTION_MODEL', 'gpt-transcribe').strip()
+    if voice_model != 'gpt-transcribe':
+        raise ConfigurationError('VOICE_TRANSCRIPTION_MODEL must be gpt-transcribe')
+    voice_enabled = env.get('VOICE_ENABLED', 'true').strip().casefold()
+    if voice_enabled not in {'true', 'false'}:
+        raise ConfigurationError('VOICE_ENABLED must be true or false')
 
     smtp_fields = ('EMAIL_HOST', 'EMAIL_PORT', 'EMAIL_USER', 'EMAIL_PASSWORD')
     if any(env.get(key, '').strip() for key in smtp_fields):
@@ -198,7 +206,8 @@ def read_settings(environ=None) -> Settings:
             ZoneInfo(env.get('DAILY_BRIEF_TIMEZONE', 'America/New_York'))
         except (ZoneInfoNotFoundError, ValueError):
             raise ConfigurationError('DAILY_BRIEF_TIMEZONE must be a valid timezone') from None
-    return Settings(token, owners, chats, app_env, resolve_memory_path(env), users, delete_users)
+    return Settings(token, owners, chats, app_env, resolve_memory_path(env), users, delete_users,
+                    voice_model, voice_enabled == 'true')
 
 
 def load_settings(env_path: Path | str | None = None) -> Settings:

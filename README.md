@@ -262,4 +262,59 @@ VOICE_DRAFT_DIAGNOSTICS.md for feature scope and operator-only retest instructio
 Draft text is AI-assisted and requires human review. New follow-up drafts never
 enter the existing birthday send queue. Synthetic diagnostics are off by default.
 
+### Bilingual voice transcription
+
+`VOICE_TRANSCRIPTION_MODEL` defaults to `gpt-transcribe`, the only allowed
+model. `VOICE_ENABLED` defaults to `true`. Set it to `false` and restart to
+disable voice downloads and transcription while keeping text and scheduled
+workflows available. Both values are validated at startup.
+
+| Provider result | Behavior |
+|---|---|
+| Simplified or Traditional Chinese with `zh`, or English including accented Latin with `en` | Accept. Preserve wording and names. |
+| Mixed Han and Latin with `zh`, optionally with `en` | Accept. English names can appear in Chinese speech. |
+| Digits or ordinary punctuation within supported content | Accept when the language checks pass. Pure numbers also require supported metadata, except an active tour can accept an exact option 1–5 with no language detection. |
+| Empty or punctuation-only result | Retry once, then offer bilingual guidance. |
+| Missing or empty language metadata, or language metadata conflicting with the script | Retry once. Reject if still indeterminate. |
+| Unsupported script including Thai, mixed supported and unsupported scripts, or unsupported language code | Reject immediately. |
+| Malformed metadata, non-text response, or Unicode controls including line breaks | Reject immediately. |
+
+| Failure | Retry policy |
+|---|---|
+| Connection failure, timeout, HTTP 408/409 or 5xx | At most one retry within the overall deadline. |
+| HTTP 429 | Retry only within the deadline and after the provider's applicable delay. If no delay is specified, wait 250 ms. |
+| Other HTTP errors or an accepted result with unrecognized intent | No STT retry. |
+
+The dedicated async client disables SDK retries and reopens the audio for each
+attempt. The provisional limits are six seconds per attempt and twelve seconds
+overall for STT including client entry and shutdown, with a separate
+twelve-second download budget. These are
+evaluation settings. One voice upload/download and STT sequence at a time is
+admitted per process. Concurrently executing voice handlers receive guidance
+while the slot is busy. Telegram and PTB still have their existing update queues.
+Telegram must report a duration greater than zero and at most 120 seconds.
+Missing reported size is allowed. Reported sizes are checked when present, and
+downloads are capped at 10 MiB during streaming. Only HTTPS downloads within
+the configured Telegram file base are supported. Local Bot API file paths,
+redirects and compressed HTTP responses are rejected.
+
+Script validation cannot prove language, correct speaker intent, or verify
+client-name accuracy. A plausible mistranscription can still reach the existing
+intent parser. Voice deletion still requires exact client resolution and the
+existing scoped confirmation. Audio is sent to the transcription provider and
+accepted transcripts may reach the existing intent provider. Locally, only fixed
+voice event categories and the existing restricted synthetic diagnostic metadata
+are logged. Cancellation prevents routing, but provider-side processing may
+continue for audio already submitted.
+
+Before rollout, independently review the offline tests. With separate approval,
+use an isolated test bot, disposable synthetic CRM data and consented synthetic
+recordings to verify model access and response metadata. Exercise short Simplified
+Chinese, Traditional Chinese, English and mixed-language utterances, accented
+names, tour digits, silence, Thai and ambiguous audio. Record aggregate results
+for metadata, accuracy, retry rate, latency and routing, and verify that
+deletion requires confirmation. Review the results before enabling voice in
+Production. Deploy with voice disabled if evaluation is pending. For rollback,
+set `VOICE_ENABLED=false` and restart to retain text workflows.
+
 Review SNAPSHOT_MANIFEST.json and SNAPSHOT_REVIEW.md before initializing Git.

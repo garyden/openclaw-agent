@@ -3,10 +3,12 @@ from __future__ import annotations
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
+import asyncio
 import os
 import re
 import json
 import tempfile
+from pathlib import Path
 from crm_logging import (
     configure_logging, log_event, log_telegram_error, log_draft_diagnostic,
     log_lifecycle_failure,
@@ -22,7 +24,7 @@ from openai import OpenAI
 
 from app_config import load_settings, read_app_env, ConfigurationError
 from authorization import (
-    allowed_chat, authorized, client_delete_rejection, crm_user_only, owner_only,
+    allowed_chat, authorized, client_delete_rejection, crm_authorized, crm_user_only, owner_only,
     set_authorization_environment,
 )
 from natural_crm import NaturalCRM, parse_request as parse_crm_request
@@ -44,6 +46,10 @@ from daily_brief import build_daily_brief, application_today
 from tour import format_tour_menu, format_tour_topic
 from email_generator import generate_birthday_email
 from email_sender import send_email
+from voice_transcription import (
+    Outcome, TOUR_NUMBERS, TranscriptionNotAuthorized, TranscriptionRejected, VoiceAudioRejected, check_voice_metadata,
+    check_audio_size, download_voice_file, transcribe_file,
+)
 
 from memory_manager import (
     load_memory,
@@ -73,6 +79,11 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 crm = None  # Initialized explicitly after validated startup.
 agent_profile = load_agent_profile()
 openai_client = None
+VOICE_ENABLED = True
+VOICE_TRANSCRIPTION_MODEL = "gpt-transcribe"
+voice_slot = asyncio.Lock()
+VOICE_GUIDANCE = "没听清这条语音。请用中文或英文再说一次，也可以输入文字。 / Please try again in Chinese or English, or type your request."
+VOICE_UNAVAILABLE = "语音识别暂时不可用。请稍后重试或输入文字。 / Voice transcription is temporarily unavailable. Please try again later or type your request."
 
 
 def get_openai_client():
@@ -83,11 +94,13 @@ def get_openai_client():
 
 
 def initialize_runtime():
-    global TOKEN, crm
+    global TOKEN, crm, VOICE_ENABLED, VOICE_TRANSCRIPTION_MODEL
     settings = load_settings()
     crm = ClientManager(settings.crm_memory_path)
     set_authorization_environment(settings.app_env, settings.client_delete_user_ids)
     TOKEN = settings.token
+    VOICE_ENABLED = settings.voice_enabled
+    VOICE_TRANSCRIPTION_MODEL = settings.voice_transcription_model
     return settings
 
 pending_email_drafts = {}
@@ -1029,17 +1042,10 @@ async def cancel_delete_client_command(update: Update, context: ContextTypes.DEF
         await update.message.reply_text("已取消删除。 / Client deletion canceled.")
 
 
-def transcribe_voice_file(file_path: str) -> str:
-    if get_openai_client() is None:
-        raise ValueError("OPENAI_API_KEY is not set")
-
-    with open(file_path, "rb") as audio_file:
-        transcript = openai_client.audio.transcriptions.create(
-            model="whisper-1",
-            file=audio_file,
-        )
-
-    return (transcript.text or "").strip()
+async def transcribe_voice_file(file_path, *, allow_tour_number=False, may_submit=None) -> str:
+    return await transcribe_file(file_path, api_key=os.getenv("OPENAI_API_KEY", ""),
+                                 model=VOICE_TRANSCRIPTION_MODEL, allow_tour_number=allow_tour_number,
+                                 may_submit=may_submit)
 
 
 def extract_voice_client_update_with_openai(text: str) -> tuple[str, str] | None:
@@ -1590,24 +1596,54 @@ async def diagnose_voice_draft_command(update: Update, context: ContextTypes.DEF
 async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message is None or update.message.voice is None:
         return
+    if not crm_authorized(update):
+        observe_client_delete_rejection(update)
+        return
+    if not VOICE_ENABLED:
+        await update.message.reply_text("语音已停用，请输入文字。 / Voice is disabled. Please type your request.")
+        return
+    if voice_slot.locked():
+        await update.message.reply_text("正在处理另一条语音。 / Another voice message is being processed. Please try again.")
+        return
 
     diagnostic = voice_draft_diagnostics.consume(update)
     if diagnostic == 'expired':
         await update.message.reply_text('Synthetic voice diagnostic expired. Re-arm it before retrying.')
         return
+
+    def voice_authorized():
+        if not crm_authorized(update):
+            observe_client_delete_rejection(update)
+            return False
+        return diagnostic != 'active' or voice_draft_diagnostics.permitted(update)
+
     log_event("voice_received")
     stage = "download"
     try:
         voice = update.message.voice
-        telegram_file = await context.bot.get_file(voice.file_id)
+        check_voice_metadata(voice)
+        async with voice_slot:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                file_path = Path(temp_dir) / "voice.ogg"
+                async with asyncio.timeout(12):
+                    telegram_file = await context.bot.get_file(voice.file_id)
+                    if not crm_authorized(update):
+                        observe_client_delete_rejection(update)
+                        return
+                    await download_voice_file(context.bot, telegram_file, file_path)
+                if not voice_authorized():
+                    return
+                check_audio_size(file_path.stat().st_size)
+                log_event("voice_downloaded")
+                stage = "transcription"
+                text = await transcribe_voice_file(
+                    file_path, allow_tour_number=pending_key(update) in pending_tours,
+                    may_submit=voice_authorized,
+                )
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            file_path = os.path.join(temp_dir, f"{voice.file_unique_id}.ogg")
-            await telegram_file.download_to_drive(file_path)
-            log_event("voice_downloaded")
-            stage = "transcription"
-            text = (transcribe_voice_file(file_path) or "").strip()
-
+        if not voice_authorized():
+            return
+        text = text.strip()
         stage = "routing"
         if text:
             log_event("voice_transcribed")
@@ -1626,8 +1662,11 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 await natural_crm.handle(update, crm, text)
                 log_event("voice_reply_sent")
                 return
-            if text in {"1", "2", "3", "4", "5"} and await handle_tour_reply(update, text):
-                log_event("voice_tour_reply_sent")
+            if text in TOUR_NUMBERS:
+                if await handle_tour_reply(update, text):
+                    log_event("voice_tour_reply_sent")
+                else:
+                    await update.message.reply_text(VOICE_GUIDANCE)
                 return
 
             log_event("voice_legacy_routed")
@@ -1664,8 +1703,8 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 client_update = extract_voice_client_update_with_openai(text)
                 if client_update is None:
                     client_update = parse_voice_client_update(text)
-            except ValueError as exc:
-                await update.message.reply_text(f"Could not update client from voice: {exc}")
+            except ValueError:
+                await update.message.reply_text(VOICE_GUIDANCE)
                 return
 
             if client_update is not None:
@@ -1675,22 +1714,48 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
                     await update.message.reply_text(
                         "Client updated from voice:\n" + crm.format_client_report(updated)
                     )
-                except Exception as exc:
+                except Exception:
                     log_event("request_failed")
-                    await update.message.reply_text(f"Could not update client from voice: {exc}")
+                    await update.message.reply_text(
+                        "请核对客户记录。 / Check the client record before trying again."
+                    )
                 return
 
-            await update.message.reply_text(f"Transcription:\n{text}")
+            await update.message.reply_text(VOICE_GUIDANCE)
         else:
             log_event("voice_empty_transcript")
-            await update.message.reply_text("I could not recognize any text in that voice message.")
+            await update.message.reply_text(VOICE_GUIDANCE)
 
+    except TranscriptionNotAuthorized:
+        return
+    except (VoiceAudioRejected, TranscriptionRejected) as error:
+        if not voice_authorized():
+            return
+        if isinstance(error, VoiceAudioRejected):
+            log_event("voice_audio_rejected")
+            reply = "请发送不超过 120 秒、10 MiB 的语音。 / Please send a voice message of at most 120 seconds and 10 MiB."
+        elif error.outcome is Outcome.UNSUPPORTED:
+            log_event("voice_unsupported_transcript")
+            reply = "目前支持中文和英文语音。 / Voice supports Chinese and English. You can also type your request."
+        elif error.outcome is Outcome.UNAVAILABLE:
+            log_event("voice_transcription_failed")
+            reply = VOICE_UNAVAILABLE
+        else:
+            log_event("voice_empty_transcript" if error.outcome is Outcome.EMPTY else "voice_unusable_transcript")
+            reply = VOICE_GUIDANCE
+        try:
+            await update.message.reply_text(reply)
+        except Exception:
+            log_event("voice_reply_failed")
+            raise
     except Exception:
+        if not voice_authorized():
+            return
         events = {"download": "voice_download_failed", "transcription": "voice_transcription_failed",
                   "routing": "voice_routing_failed"}
-        replies = {"download": "Could not download the voice message. Please try again.",
-                   "transcription": "Voice transcription failed. Please try again later.",
-                   "routing": "Could not process the voice message. Please try again."}
+        replies = {"download": "无法下载语音，请重试或输入文字。 / Could not download the voice message. Please try again or type your request.",
+                   "transcription": VOICE_UNAVAILABLE,
+                   "routing": "无法处理语音请求。 / Could not process the voice message. Please try again."}
         log_event(events[stage])
         try:
             await update.message.reply_text(replies[stage])

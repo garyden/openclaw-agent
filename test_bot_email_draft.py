@@ -80,10 +80,15 @@ class FakeContext:
 
 class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        async def download_fixture(bot_instance, telegram_file, path):
+            await telegram_file.download_to_drive(path)
+            path.write_bytes(b'synthetic audio')
+
+        self.enterContext(patch('bot.download_voice_file', new=download_fixture))
         pending_email_drafts.clear()
         self.enterContext(patch.dict("os.environ", {
-            "TELEGRAM_OWNER_IDS": "456,457", "TELEGRAM_ALLOWED_CHAT_IDS": "456,457",
-            "TELEGRAM_ALLOWED_USER_IDS": "458",
+            "TELEGRAM_OWNER_IDS": "456,457", "TELEGRAM_ALLOWED_CHAT_IDS": "123,456,457",
+            "TELEGRAM_ALLOWED_USER_IDS": "123,458",
         }))
 
     async def test_start_explains_agent_capabilities(self):
@@ -418,7 +423,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
             "subject": "A Warm Birthday Wish",
             "body": "Hi Grace,\n\nWishing you a warm and wonderful birthday.",
         }
-        voice = types.SimpleNamespace(file_id="file-1", file_unique_id="voice-1")
+        voice = types.SimpleNamespace(file_id="file-1", file_unique_id="voice-1", duration=1, file_size=15)
         update = FakeUpdate(user_id=123, voice=voice)
 
         with (
@@ -444,7 +449,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
             "subject": "Happy Birthday, Grace",
             "body": "Hi Grace,\n\nHappy birthday.",
         }
-        voice = types.SimpleNamespace(file_id="file-1", file_unique_id="voice-1")
+        voice = types.SimpleNamespace(file_id="file-1", file_unique_id="voice-1", duration=1, file_size=15)
         update = FakeUpdate(user_id=123, voice=voice)
         intent_data = {"intent": "list_clients", "client_name": "", "fields": {}}
 
@@ -478,7 +483,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_voice_router_runs_before_existing_crm_update_fallback(self):
-        voice = types.SimpleNamespace(file_id="file-1", file_unique_id="voice-1")
+        voice = types.SimpleNamespace(file_id="file-1", file_unique_id="voice-1", duration=1, file_size=15)
         update = FakeUpdate(user_id=123, voice=voice)
         intent_data = {"intent": "list_clients", "client_name": "", "fields": {}}
 
@@ -497,7 +502,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
         parse_update.assert_not_called()
 
     async def test_voice_get_client_missing_name_returns_debug_context(self):
-        voice = types.SimpleNamespace(file_id="file-1", file_unique_id="voice-1")
+        voice = types.SimpleNamespace(file_id="file-1", file_unique_id="voice-1", duration=1, file_size=15)
         update = FakeUpdate(user_id=123, voice=voice)
         intent_data = {"intent": "get_client", "client_name": "", "fields": {}}
 
@@ -519,7 +524,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"client_name": ""', update.message.replies[0])
 
     async def test_voice_without_pending_draft_uses_existing_crm_voice_flow(self):
-        voice = types.SimpleNamespace(file_id="file-1", file_unique_id="voice-1")
+        voice = types.SimpleNamespace(file_id="file-1", file_unique_id="voice-1", duration=1, file_size=15)
         update = FakeUpdate(user_id=123, voice=voice)
 
         with (
@@ -541,8 +546,8 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
         crm.update_client_from_text.assert_called_once_with("Grace Hopper", "status=active")
         self.assertIn("Client updated from voice", update.message.replies[0])
 
-    async def test_voice_falls_back_to_raw_transcription_when_no_command_matches(self):
-        voice = types.SimpleNamespace(file_id="file-1", file_unique_id="voice-1")
+    async def test_voice_gives_guidance_when_no_command_matches(self):
+        voice = types.SimpleNamespace(file_id="file-1", file_unique_id="voice-1", duration=1, file_size=15)
         update = FakeUpdate(user_id=123, voice=voice)
 
         with (
@@ -552,7 +557,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
         ):
             await handle_voice_message(update, FakeContext())
 
-        self.assertEqual(update.message.replies, ["Transcription:\nThis is just a note."])
+        self.assertIn("Please try again in Chinese or English", update.message.replies[0])
 
     async def test_voice_router_lists_clients(self):
         update = FakeUpdate()
