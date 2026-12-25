@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import tempfile
 import json
 import unittest
+from xml.etree import ElementTree
 from unittest.mock import AsyncMock, patch
 
 from telegram import CallbackQuery, Chat, Document, Message, MessageEntity, Update, User, Voice
@@ -56,6 +57,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                         patch('bot.natural_crm', self.handler), patch('bot.voice_draft_diagnostics', self.probe),
                         patch('bot.pending_tours', set()), patch('bot.download_voice_file', new=download_fixture),
                         patch('bot.pending_email_drafts', {}), patch('bot.pending_deletions', {}),
+                        patch('bot.pending_client_lookups', {}),
                         patch('bot.register_automatic_daily_brief'),
                         patch('daily_brief.application_today', return_value=TODAY)]
         for patcher in self.patches:
@@ -134,7 +136,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                   patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=audio)),
                   patch('bot.transcribe_voice_file', return_value=transcript),
                   patch('bot.extract_voice_intent_with_openai', return_value=intent),
-                  patch.object(self.crm, 'get_client', return_value=None) as lookup):
+                  patch.object(self.crm, 'read_voice_lookup', return_value=(None, [])) as lookup):
                 self.assertEqual(f'Client not found: {expected}', await self.dispatch(None, voice=True))
                 lookup.assert_called_once_with(expected)
 
@@ -148,7 +150,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                   patch('bot.transcribe_voice_file', return_value=transcript),
                   patch('bot.extract_voice_intent_with_openai',
                         return_value={'intent': 'get_client', 'client_name': 'Alex Chen'}),
-                  patch.object(self.crm, 'get_client') as lookup,
+                  patch.object(self.crm, 'read_voice_lookup') as lookup,
                   patch.object(self.crm, 'list_clients') as candidates):
                 self.assertIn('Please type the full name of one client', await self.dispatch(None, voice=True))
                 lookup.assert_not_called()
@@ -162,12 +164,303 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                   patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=audio)),
                   patch('bot.transcribe_voice_file', return_value=transcript),
                   patch('bot.extract_voice_intent_with_openai') as extract,
-                  patch.object(self.crm, 'get_client') as lookup,
+                  patch.object(self.crm, 'read_voice_lookup') as lookup,
                   patch.object(self.crm, 'list_clients') as candidates,
                   patch.object(self.crm, 'resolve_client_identity') as identity):
                 self.assertIn('Please type the full name of one client', await self.dispatch(None, voice=True))
                 for operation in (extract, lookup, candidates, identity):
                     operation.assert_not_called()
+
+    async def voice_lookup(self, name, **kwargs):
+        audio = SimpleNamespace(download_to_drive=AsyncMock())
+        with (patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=audio)),
+              patch('bot.transcribe_voice_file', return_value=f'Get client {name}'),
+              patch('bot.extract_voice_intent_with_openai', return_value={'intent': 'get_client'})):
+            return await self.dispatch(None, voice=True, **kwargs)
+
+    async def test_voice_lookup_exact_prefix_and_fuzzy_require_correct_disclosure(self):
+        import bot
+
+        self.assertIn('john@example.com', await self.voice_lookup('John Smith'))
+        self.assertFalse(bot.pending_client_lookups)
+        for name, count in (('John', 2), ('John Smyth', 1), ('John Smith', 1)):
+            with self.subTest(name=name, count=count):
+                # Changing only case still requires explicit selection.
+                spoken = name.lower() if name == 'John Smith' else name
+                preview = await self.voice_lookup(spoken)
+                request = bot.pending_client_lookups[(7, 70)]
+                self.assertTrue(request.armed)
+                self.assertEqual(len(request.choices), count)
+                self.assertIn('1. John Smith' if count == 1 else 'John Smith', preview)
+                self.assertNotIn('@example.com', preview)
+                self.assertIn(request.token, preview)
+                client_id, _ = next(choice for choice in request.choices if choice[1] == 'John Smith')
+                self.assertNotIn(client_id, preview)
+                choice = next(i for i, item in enumerate(request.choices, 1) if item[0] == client_id)
+                command = f'/select_client {request.token} {choice}'
+                self.assertIn('john@example.com', await self.dispatch(command))
+                self.assertIn('No active client lookup', await self.dispatch(command))
+        self.assertIn('john@example.com', await self.dispatch('/get_client John Smith'))
+
+    async def test_voice_lookup_session_scope_cancellation_and_revocation(self):
+        import bot
+
+        with patch.dict(os.environ, {'TELEGRAM_ALLOWED_USER_IDS': '8,9', 'TELEGRAM_ALLOWED_CHAT_IDS': '70,71'}):
+            await self.voice_lookup('John Smyth', user=8)
+            original = bot.pending_client_lookups[(8, 70)]
+            select = f'/select_client {original.token} 1'
+            cancel = f'/cancel_client_lookup {original.token}'
+            with patch.object(self.crm, 'read_selected_client', wraps=self.crm.read_selected_client) as read:
+                for command in (select, cancel):
+                    for context in ({'user': 9}, {'user': 8, 'chat': 71}, {'user': 99},
+                                    {'user': 8, 'chat_type': Chat.GROUP}, {'user': 8, 'edited': True},
+                                    {'user': 8, 'is_bot': True}):
+                        self.assertNotIn('john@example.com', await self.dispatch(command, **context))
+                        self.assertIs(bot.pending_client_lookups[(8, 70)], original)
+                read.assert_not_called()
+                self.assertIn('lookup canceled', await self.dispatch(cancel, user=8))
+                self.assertIn('No active client lookup', await self.dispatch(select, user=8))
+                read.assert_not_called()
+
+            await self.voice_lookup('John Smyth', user=8)
+            request = bot.pending_client_lookups[(8, 70)]
+            os.environ['TELEGRAM_ALLOWED_USER_IDS'] = '9'
+            self.assertEqual('', await self.dispatch('/list_clients', user=8, chat=71))
+            os.environ['TELEGRAM_ALLOWED_USER_IDS'] = '8,9'
+            self.assertIn('No active client lookup', await self.dispatch(f'/select_client {request.token} 1', user=8))
+            preview = await self.voice_lookup('John Smyth', user=8, chat_type=Chat.GROUP)
+            self.assertIn('private chat', preview)
+            self.assertNotIn('John Smith', preview)
+            self.assertFalse(bot.pending_client_lookups)
+
+    async def test_voice_lookup_duplicate_names_and_stale_uuid_rejected(self):
+        import bot
+
+        tree = ElementTree.fromstring(self.before)
+        clients = tree.find('clients')
+        john = next(row for row in clients if row.findtext('name') == 'John Smith')
+        other = next(row for row in clients if row.findtext('name') == 'John Lee')
+        path = self.path.with_name('lookup.xml')
+        for change in ('rename', 'duplicate id', 'noncanonical alias', 'deleted'):
+            with self.subTest(change=change), patch('bot.crm', ClientManager(str(path))):
+                path.write_bytes(self.before)
+                await self.voice_lookup('John Smyth')
+                request = bot.pending_client_lookups[(7, 70)]
+                after = deepcopy(tree)
+                rows = after.find('clients')
+                selected = rows[list(clients).index(john)]
+                peer = rows[list(clients).index(other)]
+                if change == 'rename':
+                    selected.find('name').text = 'New Synthetic Name'
+                elif change == 'deleted':
+                    rows.remove(selected)
+                else:
+                    peer.set('id', selected.get('id').upper() if change == 'noncanonical alias' else selected.get('id'))
+                path.write_bytes(ElementTree.tostring(after))
+                before_select = path.read_bytes()
+                self.assertIn('record is unavailable or changed',
+                              await self.dispatch(f'/select_client {request.token} 1'))
+                self.assertEqual(path.read_bytes(), before_select)
+                self.assertFalse(bot.pending_client_lookups)
+
+        other.find('name').text = 'John Smith'
+        path.write_bytes(ElementTree.tostring(tree))
+        with patch('bot.crm', ClientManager(str(path))):
+            reply = await self.voice_lookup('John Smith')
+            self.assertIn('full name of one client', reply)
+            self.assertNotIn('john@example.com', reply)
+            self.assertFalse(bot.pending_client_lookups)
+
+    async def test_voice_lookup_preview_arming_expiry_and_supersession(self):
+        import bot
+
+        now = [100]
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def deliver(message):
+            if 'Select a client.' in message and not entered.is_set():
+                entered.set()
+                await finish.wait()
+                raise RuntimeError('Synthetic delivery failure')
+
+        self.reply.side_effect = deliver
+        with patch('bot.monotonic', side_effect=lambda: now[0]):
+            sending = asyncio.create_task(self.voice_lookup('John Smyth'))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                old = bot.pending_client_lookups[(7, 70)]
+                self.assertFalse(old.armed)
+                self.assertIn('No active client lookup', await self.dispatch(f'/select_client {old.token} 1'))
+                self.assertIn('Select a client', await self.voice_lookup('John'))
+                latest = bot.pending_client_lookups[(7, 70)]
+                self.assertTrue(latest.armed)
+            finally:
+                finish.set()
+                await asyncio.wait_for(sending, 2)
+            self.assertIs(bot.pending_client_lookups[(7, 70)], latest)
+            self.assertIn('No active client lookup', await self.dispatch(f'/select_client {old.token} 1'))
+            now[0] += 300
+            self.assertIn('No active client lookup', await self.dispatch(f'/select_client {latest.token} 1'))
+            self.assertFalse(bot.pending_client_lookups)
+
+        self.reply.side_effect = [RuntimeError('Synthetic delivery failure'), None]
+        await self.voice_lookup('John Smyth')
+        self.assertFalse(bot.pending_client_lookups)
+
+        entered.clear()
+        finish.clear()
+        self.reply.side_effect = deliver
+        sending = asyncio.create_task(self.voice_lookup('John Smyth'))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            request = bot.pending_client_lookups[(7, 70)]
+            self.assertIn('lookup canceled', await self.dispatch(f'/cancel_client_lookup {request.token}'))
+        finally:
+            finish.set()
+            await asyncio.wait_for(sending, 2)
+        self.assertFalse(bot.pending_client_lookups)
+
+    async def test_voice_lookup_ambiguous_fuzzy_preview_caps_candidates(self):
+        import bot
+
+        path = self.path.with_name('ambiguous-lookup.xml')
+        manager = ClientManager(str(path))
+        for name in ('Alex Chen', 'Alex Chon', 'Alex Chun', 'Alex Chin'):
+            manager.add_client(name, email='hidden@example.com')
+        before = path.read_bytes()
+        with patch('bot.crm', manager):
+            preview = await self.voice_lookup('Alex Chan')
+            request = bot.pending_client_lookups[(7, 70)]
+            self.assertEqual(len(request.choices), 3)
+            for _, name in request.choices:
+                self.assertIn(name, preview)
+            self.assertNotIn('hidden@example.com', preview)
+            self.assertEqual(path.read_bytes(), before)
+
+    async def test_voice_lookup_revocation_while_delivering_preserves_other_sessions(self):
+        import bot
+
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+        marker = object()
+        key = (8, 70)
+
+        async def deliver(message):
+            if 'Select a client.' in message:
+                entered.set()
+                await finish.wait()
+
+        self.reply.side_effect = deliver
+        with (patch.dict(os.environ, {'TELEGRAM_ALLOWED_USER_IDS': '8'}),
+              patch('bot.pending_client_actions', {key: marker}),
+              patch('bot.pending_client_imports', {key: marker})):
+            for observe_by_update in (False, True):
+                entered.clear()
+                finish.clear()
+                pending = asyncio.create_task(self.voice_lookup('John Smyth', user=8))
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    request = bot.pending_client_lookups[key]
+                    os.environ['TELEGRAM_ALLOWED_USER_IDS'] = ''
+                    if observe_by_update:
+                        self.assertEqual('', await self.dispatch('/list_clients', user=8))
+                        os.environ['TELEGRAM_ALLOWED_USER_IDS'] = '8'
+                finally:
+                    finish.set()
+                    await asyncio.wait_for(pending, 2)
+                self.assertNotIn(key, bot.pending_client_lookups)
+                os.environ['TELEGRAM_ALLOWED_USER_IDS'] = '8'
+                self.assertIn('No active client lookup', await self.dispatch(f'/select_client {request.token} 1', user=8))
+                self.assertIs(bot.pending_client_actions[key], marker)
+                self.assertIs(bot.pending_client_imports[key], marker)
+
+    async def test_voice_lookup_checks_authorization_after_storage_reads(self):
+        import bot
+
+        with patch.dict(os.environ, {'TELEGRAM_ALLOWED_USER_IDS': '8'}):
+            read_lookup = self.crm.read_voice_lookup
+            read_selected = self.crm.read_selected_client
+
+            def revoke_after_read(read, *args):
+                result = read(*args)
+                os.environ['TELEGRAM_ALLOWED_USER_IDS'] = ''
+                return result
+
+            for name in ('John Smith', 'John Smyth'):
+                with patch.object(self.crm, 'read_voice_lookup', side_effect=lambda name: revoke_after_read(read_lookup, name)):
+                    self.assertEqual('', await self.voice_lookup(name, user=8))
+                self.assertFalse(bot.pending_client_lookups)
+                os.environ['TELEGRAM_ALLOWED_USER_IDS'] = '8'
+
+            await self.voice_lookup('John Smyth', user=8)
+            original = bot.pending_client_lookups[(8, 70)]
+            command = f'/select_client {original.token} 1'
+            with patch.object(self.crm, 'read_selected_client', side_effect=lambda *args: revoke_after_read(read_selected, *args)):
+                self.assertEqual('', await self.dispatch(command, user=8))
+            os.environ['TELEGRAM_ALLOWED_USER_IDS'] = '8'
+            self.assertIn('No active client lookup', await self.dispatch(command, user=8))
+
+    async def test_voice_lookup_expiry_during_selected_record_read(self):
+        import bot
+
+        read_selected = self.crm.read_selected_client
+        now = [100]
+
+        def read_and_expire(*args):
+            report = read_selected(*args)
+            now[0] += 300
+            return report
+
+        with patch('bot.monotonic', side_effect=lambda: now[0]):
+            await self.voice_lookup('John Smyth')
+            original = bot.pending_client_lookups[(7, 70)]
+            command = f'/select_client {original.token} 1'
+            with patch.object(self.crm, 'read_selected_client', side_effect=read_and_expire):
+                reply = await self.dispatch(command)
+            self.assertIn('Client lookup expired', reply)
+            self.assertNotIn('john@example.com', reply)
+            self.assertIn('No active client lookup', await self.dispatch(command))
+
+    async def test_diagnostic_eligibility_loss_preserves_armed_client_lookup(self):
+        import bot
+
+        await self.voice_lookup('John Smyth')
+        original = bot.pending_client_lookups[(7, 70)]
+        audio = SimpleNamespace(download_to_drive=AsyncMock())
+        with (patch.object(self.probe, 'consume', return_value='active'),
+              patch.object(self.probe, 'permitted', side_effect=[True, False]),
+              patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=audio)),
+              patch('bot.transcribe_voice_file', return_value='Get client John Smith'),
+              patch('bot.analyze_synthetic_transcript') as analyze):
+            self.assertEqual('', await self.dispatch(None, voice=True))
+            analyze.assert_not_called()
+        self.assertIs(bot.pending_client_lookups[(7, 70)], original)
+        self.assertIn('john@example.com', await self.dispatch(f'/select_client {original.token} 1'))
+
+    async def test_voice_lookup_never_offers_candidates_with_invalid_ids(self):
+        import bot
+
+        path = self.path.with_name('invalid-candidate-ids.xml')
+        path.write_bytes(self.before)
+        manager = ClientManager(str(path))
+        with patch('bot.crm', manager):
+            for failure in ('missing', 'malformed', 'duplicate'):
+                with self.subTest(failure=failure):
+                    root = ElementTree.fromstring(self.before)
+                    records = {row.findtext('name'): row for row in root.findall('clients/client')}
+                    candidate = records['John Smith']
+                    if failure == 'missing':
+                        del candidate.attrib['id']
+                    else:
+                        candidate.set('id', 'invalid' if failure == 'malformed' else records['John Lee'].get('id'))
+                    path.write_bytes(ElementTree.tostring(root))
+                    before = path.read_bytes()
+                    reply = await self.voice_lookup('John Smyth')
+                    self.assertIn('full name of one client', reply)
+                    self.assertNotIn('/select_client', reply)
+                    self.assertFalse(bot.pending_client_lookups)
+                    self.assertEqual(path.read_bytes(), before)
 
     async def test_disabled_voice_keeps_text_available_and_unknown_users_silent(self):
         with (patch('bot.VOICE_ENABLED', False),
@@ -214,6 +507,8 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                     mock.assert_not_called()
 
     async def test_voice_admission_cancellation_and_post_stt_revocation(self):
+        import bot
+
         entered = asyncio.Event()
         complete = asyncio.Event()
         paths = []
@@ -225,7 +520,16 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
             return 'Who should I follow up with today?'
 
         audio = SimpleNamespace(download_to_drive=AsyncMock())
-        with (patch.dict(os.environ, {'TELEGRAM_ALLOWED_USER_IDS': '8'}),
+        with patch.dict(os.environ, {'TELEGRAM_ALLOWED_USER_IDS': '8'}):
+            await self.voice_lookup('John Smyth', user=8)
+            original = bot.pending_client_lookups[(8, 70)]
+            await self.assert_post_stt_revocation(entered, complete, paths, transcribe, audio)
+            self.assertNotIn((8, 70), bot.pending_client_lookups)
+            os.environ['TELEGRAM_ALLOWED_USER_IDS'] = '8'
+            self.assertIn('No active client lookup', await self.dispatch(f'/select_client {original.token} 1', user=8))
+
+    async def assert_post_stt_revocation(self, entered, complete, paths, transcribe, audio):
+        with (
               patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=audio)) as download,
               patch('bot.transcribe_voice_file', side_effect=transcribe),
               patch('bot.parse_crm_request') as route):
@@ -273,27 +577,41 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                                   close=AsyncMock())
             sdk.__aenter__ = AsyncMock(return_value=sdk)
             with (self.subTest(during_download=during_download),
-                  patch.dict(os.environ, {'TELEGRAM_ALLOWED_USER_IDS': '8', 'OPENAI_API_KEY': 'synthetic'}),
+                  patch.dict(os.environ, {'TELEGRAM_ALLOWED_USER_IDS': '8', 'OPENAI_API_KEY': 'synthetic'})):
+                await self.voice_lookup('John Smyth', user=8)
+                original = bot.pending_client_lookups[(8, 70)]
+                await self.voice_lookup('John Smyth')
+                other = bot.pending_client_lookups[(7, 70)]
+                await self.assert_voice_revocation_before_submission(during_download, entered, complete, paths, download, create, sdk)
+                self.assertNotIn((8, 70), bot.pending_client_lookups)
+                self.assertIs(bot.pending_client_lookups[(7, 70)], other)
+                os.environ['TELEGRAM_ALLOWED_USER_IDS'] = '8'
+                self.assertIn('No active client lookup', await self.dispatch(f'/select_client {original.token} 1', user=8))
+
+    async def assert_voice_revocation_before_submission(self, during_download, entered, complete, paths, download, create, sdk):
+        import bot
+
+        with (
                   patch.object(ExtBot, 'get_file', new_callable=AsyncMock),
                   patch('bot.download_voice_file', new=download),
                   patch('voice_transcription.AsyncOpenAI', return_value=sdk) as factory,
                   patch('bot.parse_crm_request') as route,
                   patch.object(self.crm, 'list_clients') as lookup):
-                request = asyncio.create_task(self.dispatch(None, user=8, voice=True))
-                await asyncio.wait_for(entered.wait(), 2)
-                os.environ['TELEGRAM_ALLOWED_USER_IDS'] = ''
-                complete.set()
-                self.assertEqual('', await asyncio.wait_for(request, 2))
-                if during_download:
-                    factory.assert_not_called()
-                    create.assert_not_awaited()
-                else:
-                    create.assert_awaited_once()
-                    sdk.close.assert_awaited_once()
-                route.assert_not_called()
-                lookup.assert_not_called()
-                self.assertFalse(bot.voice_slot.locked())
-                self.assertFalse(paths[0].parent.exists())
+            request = asyncio.create_task(self.dispatch(None, user=8, voice=True))
+            await asyncio.wait_for(entered.wait(), 2)
+            os.environ['TELEGRAM_ALLOWED_USER_IDS'] = ''
+            complete.set()
+            self.assertEqual('', await asyncio.wait_for(request, 2))
+            if during_download:
+                factory.assert_not_called()
+                create.assert_not_awaited()
+            else:
+                create.assert_awaited_once()
+                sdk.close.assert_awaited_once()
+            route.assert_not_called()
+            lookup.assert_not_called()
+            self.assertFalse(bot.voice_slot.locked())
+            self.assertFalse(paths[0].parent.exists())
 
     async def test_daily_user_can_use_onboarding_crm_and_bilingual_voice(self):
         with patch.dict('os.environ', {'TELEGRAM_ALLOWED_USER_IDS': '8'}):

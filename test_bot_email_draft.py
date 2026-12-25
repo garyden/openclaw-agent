@@ -8,7 +8,7 @@ telegram = types.ModuleType("telegram")
 telegram.Update = object
 
 telegram_ext = types.ModuleType("telegram.ext")
-for name in ["ApplicationBuilder", "CommandHandler", "MessageHandler", "ContextTypes", "filters"]:
+for name in ["ApplicationBuilder", "CommandHandler", "MessageHandler", "ContextTypes", "TypeHandler", "filters"]:
     setattr(telegram_ext, name, object())
 
 openai = types.ModuleType("openai")
@@ -514,11 +514,11 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
             patch("bot.extract_voice_client_update_with_openai") as extract_update,
             patch("bot.parse_voice_client_update") as parse_update,
         ):
-            crm.get_client.return_value = {"name": "Alex Chen"}
+            crm.read_voice_lookup.return_value = ({"name": "Alex Chen"}, [])
             crm.format_client_report.return_value = "Client: Alex Chen"
             await handle_voice_message(update, FakeContext())
 
-        crm.get_client.assert_called_once_with("Alex Chen")
+        crm.read_voice_lookup.assert_called_once_with("Alex Chen")
         extract_update.assert_not_called()
         parse_update.assert_not_called()
         self.assertEqual(len(update.message.replies), 1)
@@ -582,7 +582,7 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
         client = {"name": "Grace Hopper", "status": "active"}
 
         with patch("bot.crm") as crm:
-            crm.get_client.return_value = client
+            crm.read_voice_lookup.return_value = (client, [])
             crm.format_client_report.return_value = "Client: Grace Hopper"
 
             handled = await route_voice_intent(
@@ -592,61 +592,55 @@ class BotEmailDraftTest(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertTrue(handled)
-        crm.get_client.assert_called_once_with("Grace Hopper")
+        crm.read_voice_lookup.assert_called_once_with("Grace Hopper")
         crm.format_client_report.assert_called_once_with(client)
         self.assertEqual(update.message.replies, ["Client: Grace Hopper"])
 
-    async def test_voice_router_get_client_not_found_returns_debug_context(self):
+    async def test_voice_router_get_client_not_found_hides_debug_context(self):
         update = FakeUpdate()
         intent_data = {"intent": "get_client", "client_name": "Alex Chen", "fields": {}}
 
         with patch("bot.DEBUG", True), patch("bot.authorized", return_value=True), patch("bot.crm") as crm:
-            crm.get_client.return_value = None
+            crm.read_voice_lookup.return_value = (None, [])
 
             handled = await route_voice_intent(update, intent_data, "Get client Alex Chen")
 
         self.assertTrue(handled)
-        crm.get_client.assert_called_once_with("Alex Chen")
+        crm.read_voice_lookup.assert_called_once_with("Alex Chen")
         self.assertEqual(len(update.message.replies), 1)
         self.assertIn("Client not found: Alex Chen", update.message.replies[0])
-        self.assertIn("Heard: Get client Alex Chen", update.message.replies[0])
-        self.assertIn("Intent: get_client", update.message.replies[0])
-        self.assertIn('"client_name": "Alex Chen"', update.message.replies[0])
+        self.assertNotIn("Heard:", update.message.replies[0])
 
-    async def test_voice_router_get_client_not_found_suggests_close_match(self):
+    async def test_voice_router_get_client_nonexact_private_displays_choice(self):
         update = FakeUpdate()
+        update.effective_chat.type = "private"
         intent_data = {"intent": "get_client", "client_name": "Alex Chan", "fields": {}}
 
-        with patch("bot.DEBUG", True), patch("bot.authorized", return_value=True), patch("bot.crm") as crm:
-            crm.get_client.return_value = None
-            crm.suggest_client_name.return_value = "Alex Chen"
+        with patch("bot.DEBUG", True), patch("bot.authorized", return_value=True), patch("bot.crm") as crm, patch("bot.pending_client_lookups", {}):
+            crm.read_voice_lookup.return_value = (None, [{"name": "Alex Chen", "client_id": "synthetic-id"}])
 
             handled = await route_voice_intent(update, intent_data, "Get client Alex Chan")
 
         self.assertTrue(handled)
-        crm.get_client.assert_called_once_with("Alex Chan")
-        crm.suggest_client_name.assert_called_once_with("Alex Chan")
-        self.assertIn("Client not found: Alex Chan", update.message.replies[0])
-        self.assertIn("Did you mean: Alex Chen?", update.message.replies[0])
-        self.assertIn("Heard: Get client Alex Chan", update.message.replies[0])
+        crm.read_voice_lookup.assert_called_once_with("Alex Chan")
+        crm.format_client_report.assert_not_called()
+        self.assertIn("1. Alex Chen", update.message.replies[0])
+        self.assertNotIn("synthetic-id", update.message.replies[0])
 
-    async def test_voice_router_get_client_not_found_suggests_close_match_without_debug(self):
+    async def test_voice_router_get_client_nonexact_group_hides_candidates(self):
         update = FakeUpdate()
         intent_data = {"intent": "get_client", "client_name": "Alex Chan", "fields": {}}
 
         with patch("bot.DEBUG", False), patch("bot.crm") as crm:
-            crm.get_client.return_value = None
-            crm.suggest_client_name.return_value = "Alex Chen"
+            crm.read_voice_lookup.return_value = (None, [{"name": "Alex Chen", "client_id": "synthetic-id"}])
 
             handled = await route_voice_intent(update, intent_data, "Get client Alex Chan")
 
         self.assertTrue(handled)
-        crm.get_client.assert_called_once_with("Alex Chan")
-        crm.suggest_client_name.assert_called_once_with("Alex Chan")
-        self.assertEqual(
-            update.message.replies,
-            ["Client not found: Alex Chan\nDid you mean: Alex Chen?"],
-        )
+        crm.read_voice_lookup.assert_called_once_with("Alex Chan")
+        crm.format_client_report.assert_not_called()
+        self.assertIn("private chat", update.message.replies[0])
+        self.assertNotIn("Alex Chen", update.message.replies[0])
 
     async def test_voice_router_generate_birthday_email_suggests_close_match(self):
         update = FakeUpdate()

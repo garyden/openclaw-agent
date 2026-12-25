@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from telegram import Update
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, TypeHandler, filters
 
 import asyncio
 import os
@@ -24,8 +24,8 @@ from openai import OpenAI
 
 from app_config import load_settings, read_app_env, ConfigurationError
 from authorization import (
-    allowed_chat, authorized, client_delete_rejection, crm_authorized, crm_user_only, owner_only,
-    set_authorization_environment,
+    allowed_chat, authorized, client_delete_rejection, crm_user_only, owner_only,
+    rejection_category, set_authorization_environment,
 )
 from natural_crm import NaturalCRM, parse_request as parse_crm_request
 from ai_parser import parse_user_intent
@@ -125,6 +125,18 @@ class PendingDeletion:
 
 pending_deletions: dict[tuple[int, int], PendingDeletion] = {}
 DELETE_TTL_SECONDS = 300
+
+
+@dataclass(frozen=True, repr=False)
+class PendingClientLookup:
+    token: str
+    choices: tuple[tuple[str, str], ...]
+    expires_at: float
+    armed: bool = False
+
+
+pending_client_lookups: dict[tuple[int, int], PendingClientLookup] = {}
+CLIENT_LOOKUP_TTL_SECONDS = 300
 
 pending_tours = set()
 natural_crm = NaturalCRM(profile=agent_profile)
@@ -699,6 +711,154 @@ async def get_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await update.message.reply_text(crm.format_client_report(client))
 
 
+def invalidate_client_lookups(update: Update, rejection: str | None) -> None:
+    user = getattr(update, "effective_user", None)
+    if getattr(update, "message", None) is None or getattr(user, "is_bot", None) is not False:
+        return
+    user_id = getattr(user, "id", None)
+    if type(user_id) is not int or user_id <= 0:
+        return
+    chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
+    now = monotonic()
+    for key, request in tuple(pending_client_lookups.items()):
+        if request.expires_at <= now or (
+            key[0] == user_id and (
+                rejection == "owner_not_allowed"
+                or (rejection == "chat_not_allowed" and key[1] == chat_id)
+                or not allowed_chat(key[1])
+            )
+        ):
+            del pending_client_lookups[key]
+
+
+def client_lookup_authorized(update: Update) -> bool:
+    rejection = rejection_category(update, allow_daily_users=True)
+    invalidate_client_lookups(update, rejection)
+    return rejection is None
+
+
+async def observe_client_lookup_access(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    client_lookup_authorized(update)
+
+
+def lookup_name_key(name: str) -> str:
+    return " ".join(name.casefold().split())
+
+
+async def show_voice_client_lookup(update: Update, name: str) -> None:
+    if update.message is None or not client_lookup_authorized(update):
+        return
+    key = pending_key(update)
+    private = getattr(update.effective_chat, "type", None) == "private"
+    if private:
+        pending_client_lookups.pop(key, None)
+
+    report, records = crm.read_voice_lookup(name)
+    if not client_lookup_authorized(update):
+        return
+    if report is not None:
+        message = crm.format_client_report(report)
+        if client_lookup_authorized(update):
+            await update.message.reply_text(message)
+        return
+    target = lookup_name_key(name)
+    matches = [record for record in records if lookup_name_key(record["name"]) == target]
+    if not matches:
+        matches = [record for record in records if lookup_name_key(record["name"]).startswith(target + " ")]
+    matches = matches or resolve_client_reference(name, records)["candidates"]
+    choices = matches[:3]
+    if not choices:
+        await update.message.reply_text(f"Client not found: {name}")
+        return
+    if not private:
+        await update.message.reply_text("请在私聊中选择客户。 / Use the bot's private chat to select a client.")
+        return
+
+    for record in choices:
+        comparable = lookup_name_key(record["name"])
+        if (not record["client_id"] or not record["name"].isprintable()
+                or sum(lookup_name_key(item["name"]) == comparable for item in records) != 1):
+            await update.message.reply_text(VOICE_LOOKUP_GUIDANCE)
+            return
+
+    request = PendingClientLookup(
+        token_urlsafe(24), tuple((item["client_id"], item["name"]) for item in choices),
+        monotonic() + CLIENT_LOOKUP_TTL_SECONDS,
+    )
+    if not client_lookup_authorized(update):
+        return
+    pending_client_lookups[key] = request
+    names = "\n".join(f"{number}. {display}" for number, (_, display) in enumerate(request.choices, 1))
+    delivered = False
+    try:
+        await update.message.reply_text(
+            f"请选择客户。 / Select a client.\n{names}\n\n"
+            f"/select_client {request.token} <choice>\n/cancel_client_lookup {request.token}"
+        )
+        delivered = True
+    except Exception:
+        if pending_client_lookups.get(key) is request:
+            raise
+    finally:
+        still_authorized = client_lookup_authorized(update)
+        if pending_client_lookups.get(key) is request:
+            if delivered and still_authorized:
+                pending_client_lookups[key] = replace(request, armed=True)
+            else:
+                del pending_client_lookups[key]
+
+
+async def take_client_lookup(update: Update, *, selecting: bool) -> tuple[PendingClientLookup, int] | None:
+    if update.message is None:
+        return None
+    if not client_lookup_authorized(update) or getattr(update.effective_chat, "type", None) != "private":
+        return None
+    key = pending_key(update)
+    request = pending_client_lookups.get(key)
+    args = (update.message.text or "").split()[1:]
+    if (request is None or (selecting and not request.armed) or len(args) != (2 if selecting else 1)
+            or args[0] != request.token):
+        await update.message.reply_text("没有可用的客户查询。 / No active client lookup for that request.")
+        return None
+    choice = 0
+    if selecting:
+        options = [str(number) for number in range(1, len(request.choices) + 1)]
+        if args[1] not in options:
+            await update.message.reply_text("请选择列表中的编号。 / Choose a number from the preview.")
+            return None
+        choice = options.index(args[1])
+    del pending_client_lookups[key]
+    return request, choice
+
+
+async def select_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    selected = await take_client_lookup(update, selecting=True)
+    if selected is None or not client_lookup_authorized(update):
+        return
+    request, choice = selected
+    try:
+        report = crm.read_selected_client(*request.choices[choice])
+    except (ClientIdentityError, ParseError, OSError):
+        report = None
+    if not client_lookup_authorized(update):
+        return
+    if report is None:
+        await update.message.reply_text("客户记录已变化，请重新查询。 / The client record is unavailable or changed. Start a new lookup.")
+        return
+    message = crm.format_client_report(report)
+    if not client_lookup_authorized(update):
+        return
+    if request.expires_at <= monotonic():
+        await update.message.reply_text("客户查询已过期。 / Client lookup expired. Start a new lookup.")
+        return
+    await update.message.reply_text(message)
+
+
+async def cancel_client_lookup_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await take_client_lookup(update, selecting=False) is not None:
+        await update.message.reply_text("已取消客户查询。 / Client lookup canceled.")
+
+
 async def generate_birthday_email_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message is None:
         return
@@ -1200,30 +1360,7 @@ async def route_voice_intent(
             await update.message.reply_text(VOICE_LOOKUP_GUIDANCE)
             return True
 
-        resolution = resolve_spoken_client(client_name)
-        if resolution["status"] == "ambiguous":
-            await update.message.reply_text(
-                format_ambiguous_client_reply(client_name, resolution)
-            )
-            return True
-        client = resolution.get("client")
-        if not client:
-            if DEBUG and heard_text and authorized(update):
-                await update.message.reply_text(
-                    format_voice_intent_debug_reply(heard_text, intent_data, client_name)
-                )
-                return True
-
-            await update.message.reply_text(format_client_not_found_reply(client_name))
-            return True
-
-        prefix = ""
-        if resolution["status"] == "likely":
-            prefix = (
-                f'Showing closest match for "{client_name}": '
-                f"{client.get('name', '')}\n\n"
-            )
-        await update.message.reply_text(prefix + crm.format_client_report(client))
+        await show_voice_client_lookup(update, client_name)
         return True
 
     if intent == "update_client":
@@ -1596,7 +1733,7 @@ async def diagnose_voice_draft_command(update: Update, context: ContextTypes.DEF
 async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message is None or update.message.voice is None:
         return
-    if not crm_authorized(update):
+    if not client_lookup_authorized(update):
         observe_client_delete_rejection(update)
         return
     if not VOICE_ENABLED:
@@ -1611,11 +1748,14 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text('Synthetic voice diagnostic expired. Re-arm it before retrying.')
         return
 
-    def voice_authorized():
-        if not crm_authorized(update):
+    def voice_crm_authorized():
+        if not client_lookup_authorized(update):
             observe_client_delete_rejection(update)
             return False
-        return diagnostic != 'active' or voice_draft_diagnostics.permitted(update)
+        return True
+
+    def voice_authorized():
+        return voice_crm_authorized() and (diagnostic != 'active' or voice_draft_diagnostics.permitted(update))
 
     log_event("voice_received")
     stage = "download"
@@ -1627,8 +1767,7 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 file_path = Path(temp_dir) / "voice.ogg"
                 async with asyncio.timeout(12):
                     telegram_file = await context.bot.get_file(voice.file_id)
-                    if not crm_authorized(update):
-                        observe_client_delete_rejection(update)
+                    if not voice_crm_authorized():
                         return
                     await download_voice_file(context.bot, telegram_file, file_path)
                 if not voice_authorized():
@@ -2060,6 +2199,9 @@ def main():
         builder.post_init(after_initialize)
         app = builder.build()
         app.add_error_handler(handle_application_error)
+        app.add_handler(TypeHandler(
+            Update, crm_user_only(observe_client_lookup_access, on_rejection=client_lookup_authorized),
+        ), group=-1)
 
         app.add_handler(CommandHandler(
             "diagnose_voice_draft",
@@ -2104,6 +2246,14 @@ def main():
         ))
         app.add_handler(CommandHandler("daily_brief", crm_user_only(daily_brief_command, command_name="daily_brief")))
         app.add_handler(CommandHandler("get_client", crm_user_only(get_client_command, command_name="get_client")))
+        app.add_handler(CommandHandler(
+            "select_client", crm_user_only(select_client_command, command_name="select_client"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
+        app.add_handler(CommandHandler(
+            "cancel_client_lookup", crm_user_only(cancel_client_lookup_command, command_name="cancel_client_lookup"),
+            filters=filters.UpdateType.MESSAGE,
+        ))
         app.add_handler(CommandHandler(
             "delete_client",
             crm_user_only(delete_client_command, command_name="delete_client",

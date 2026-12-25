@@ -314,6 +314,15 @@ such as 和, 与, 與, 及, or 或 can also require typed lookup. The grammar ca
 recover words that transcription omitted or distinguish every possible list of
 names from one long name.
 
+A unique exact full-name voice lookup can show a report immediately. Other
+matches may show up to three names in an authorized private chat. Use
+`/select_client <request_token> <choice>` to open the selected report or
+`/cancel_client_lookup <request_token>` to discard the preview. The preview
+expires after five minutes, is bound to the original user and chat, and is
+cleared by a restart. Candidate selection requires a valid unique CRM ID and
+rejects records that were deleted or renamed after the preview. Typed
+`/get_client` keeps its existing matching rules.
+
 Before rollout, independently review the offline tests. With separate approval,
 use an isolated test bot, disposable synthetic CRM data and consented synthetic
 recordings to verify model access and response metadata. Exercise short Simplified
