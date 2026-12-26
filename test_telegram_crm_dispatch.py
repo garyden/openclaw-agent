@@ -374,6 +374,179 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(bot.pending_client_lookups)
             self.assertEqual(path.read_bytes(), before)
 
+    async def test_deletion_buttons_and_commands_share_claim_before_acknowledgment(self):
+        import bot
+
+        manager = ClientManager(self.path.with_name('button-deletion.xml'))
+        manager.add_client('Synthetic Voice')
+        manager.add_client('Synthetic Slash')
+        preview = self.lookup_preview_message()
+        self.reply.return_value = preview
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def acknowledge(*args, **kwargs):
+            entered.set()
+            await finish.wait()
+
+        with (patch('bot.crm', manager),
+              patch.object(CallbackQuery, 'answer', new=AsyncMock(side_effect=acknowledge)),
+              patch.object(ExtBot, 'edit_message_reply_markup', new_callable=AsyncMock) as edit,
+              patch.object(manager, 'delete_client_if_unchanged', wraps=manager.delete_client_if_unchanged) as delete,
+              patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=SimpleNamespace(download_to_drive=AsyncMock()))),
+              patch('bot.transcribe_voice_file', return_value='Delete client Synthetic Voice'),
+              patch('bot.extract_voice_intent_with_openai',
+                    return_value={'intent': 'delete_client', 'client_name': 'Synthetic Voice'})):
+            self.assertIn('/confirm_delete_client', await self.dispatch(None, voice=True))
+            request = bot.pending_deletions[(7, 70)]
+            confirm, cancel = self.reply.await_args.kwargs['reply_markup'].inline_keyboard[0]
+            self.assertIn('Confirm Delete', confirm.text)
+            self.assertIn('Cancel', cancel.text)
+            self.assertNotIn(request.client_id, confirm.callback_data)
+            callback = asyncio.create_task(self.dispatch_lookup_callback(confirm.callback_data, preview))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                self.assertIsNone(manager.get_client('Synthetic Voice'))
+                self.assertIn('Client deleted', self.reply.await_args.args[0])
+                self.assertIn('No client deletion', await self.dispatch(f'/confirm_delete_client {request.request_id}'))
+                delete.assert_called_once()
+            finally:
+                finish.set()
+                await asyncio.wait_for(callback, 2)
+            self.assertEqual('', await self.dispatch_lookup_callback(confirm.callback_data, preview))
+            edit.assert_awaited_once_with(chat_id=70, message_id=preview.message_id, reply_markup=None)
+
+            self.reply.return_value = self.lookup_preview_message(501)
+            await self.dispatch('/delete_client Synthetic Slash')
+            request = bot.pending_deletions[(7, 70)]
+            confirm = self.reply.await_args.kwargs['reply_markup'].inline_keyboard[0][0]
+            self.assertIn('Client deleted', await self.dispatch(f'/confirm_delete_client {request.request_id}'))
+            self.assertEqual('', await self.dispatch_lookup_callback(confirm.callback_data, self.reply.return_value))
+            self.assertEqual(2, delete.call_count)
+
+    async def test_deletion_callback_origin_revocation_and_cancellation(self):
+        import bot
+
+        field = 'TELEGRAM_CLIENT_DELETE_USER_IDS'
+        env = {'APP_ENV': 'production', 'TELEGRAM_ALLOWED_USER_IDS': '8,9', field: '8',
+               'TELEGRAM_ALLOWED_CHAT_IDS': '70,71'}
+        preview = self.lookup_preview_message()
+        self.reply.return_value = preview
+        with (patch.dict(os.environ, env),
+              patch('authorization._startup_authorization', ('production', frozenset({8}))),
+              patch.object(CallbackQuery, 'answer', new_callable=AsyncMock),
+              patch.object(ExtBot, 'edit_message_reply_markup', new_callable=AsyncMock) as edit,
+              patch.object(self.crm, 'delete_client_if_unchanged') as delete):
+            await self.dispatch('/delete_client John Smith', user=8)
+            request = bot.pending_deletions[(8, 70)]
+            data = f'del1:{request.request_id}:confirm'
+            for callback_data, message, user in (
+                (data, preview, 9),
+                (data, preview, 99),
+                (data, self.lookup_preview_message(501), 8),
+                (data, self.lookup_preview_message(chat=71), 8),
+                (data, self.lookup_preview_message(chat_type=Chat.GROUP), 8),
+                (data, self.lookup_preview_message(author=User(1000, 'Other bot', True)), 8),
+                (f'del1:{"Z" * 22}:confirm', preview, 8),
+                (f'del1:{request.request_id}:select', preview, 8),
+                (f'lk1:{request.request_id}:c', preview, 8),
+            ):
+                self.assertEqual('', await self.dispatch_lookup_callback(callback_data, message, user=user))
+                self.assertIs(bot.pending_deletions[(8, 70)], request)
+            os.environ[field] = ''
+            self.assertEqual('', await self.dispatch_lookup_callback(data, preview, user=8))
+            self.assertNotIn((8, 70), bot.pending_deletions)
+            os.environ[field] = '8'
+            self.assertEqual('', await self.dispatch_lookup_callback(data, preview, user=8))
+            await self.dispatch('/delete_client John Smith', user=8)
+            current = bot.pending_deletions[(8, 70)]
+            self.assertIn('Client deletion canceled', await self.dispatch_lookup_callback(
+                f'del1:{current.request_id}:cancel', preview, user=8))
+            self.assertIn('No client deletion', await self.dispatch(f'/confirm_delete_client {current.request_id}', user=8))
+            edit.assert_awaited_once()
+            delete.assert_not_called()
+
+    async def test_deletion_callback_expiry_stale_fingerprint_and_failed_delivery(self):
+        import bot
+
+        manager = ClientManager(self.path.with_name('failed-button-deletion.xml'))
+        manager.add_client('Synthetic Client')
+        path = Path(manager.xml_path)
+        preview = self.lookup_preview_message()
+        self.reply.return_value = preview
+        now = [100]
+        with (patch('bot.crm', manager), patch('bot.monotonic', side_effect=lambda: now[0]),
+              patch.object(CallbackQuery, 'answer', new=AsyncMock(side_effect=NetworkError('synthetic'))),
+              patch.object(ExtBot, 'edit_message_reply_markup', new=AsyncMock(side_effect=NetworkError('synthetic'))) as edit,
+              patch.object(manager, 'delete_client_if_unchanged', wraps=manager.delete_client_if_unchanged) as delete):
+            self.reply.side_effect = [NetworkError('synthetic preview failure'), None]
+            self.assertIn('Preview delivery failed', await self.dispatch('/delete_client Synthetic Client'))
+            self.assertFalse(bot.pending_deletions)
+            self.reply.side_effect = None
+            for scenario in ('expired', 'stale', 'deleted'):
+                await self.dispatch('/delete_client Synthetic Client')
+                request = bot.pending_deletions[(7, 70)]
+                data = f'del1:{request.request_id}:confirm'
+                if scenario == 'expired':
+                    now[0] += bot.DELETE_TTL_SECONDS
+                elif scenario == 'stale':
+                    manager.update_client('Synthetic Client', notes='Synthetic concurrent change')
+                else:
+                    self.reply.side_effect = [NetworkError('synthetic result failure'), None]
+                before = path.read_bytes()
+                reply = await self.dispatch_lookup_callback(data, preview)
+                if scenario == 'expired':
+                    self.assertEqual('', reply)
+                elif scenario == 'stale':
+                    self.assertIn('record changed', reply)
+                else:
+                    self.assertIn('Verify the current client list', reply)
+                    self.assertIsNone(manager.get_client('Synthetic Client'))
+                if scenario != 'deleted':
+                    self.assertEqual(path.read_bytes(), before)
+                self.assertFalse(bot.pending_deletions)
+                self.reply.side_effect = None
+                self.assertEqual('', await self.dispatch_lookup_callback(data, preview))
+            self.assertEqual(2, edit.await_count)
+            self.assertEqual(2, delete.call_count)
+
+    async def test_deletion_button_rechecks_delegate_grant_inside_storage_lock(self):
+        import bot
+        import client_manager
+
+        manager = ClientManager(self.path.with_name('locked-button-deletion.xml'))
+        manager.add_client('Synthetic Client')
+        path = Path(manager.xml_path)
+        before = path.read_bytes()
+        preview = self.lookup_preview_message()
+        self.reply.return_value = preview
+        transaction = client_manager.memory_write_transaction
+        field = 'TELEGRAM_CLIENT_DELETE_USER_IDS'
+
+        @contextmanager
+        def revoke_inside_lock(memory_path):
+            with transaction(memory_path) as locked:
+                os.environ[field] = ''
+                yield locked
+
+        with (patch('bot.crm', manager),
+              patch.dict(os.environ, {'APP_ENV': 'production', 'TELEGRAM_ALLOWED_USER_IDS': '8', field: '8'}),
+              patch('authorization._startup_authorization', ('production', frozenset({8}))),
+              patch.object(CallbackQuery, 'answer', new_callable=AsyncMock),
+              patch.object(ExtBot, 'edit_message_reply_markup', new_callable=AsyncMock)):
+            await self.dispatch('/delete_client Synthetic Client', user=8)
+            request = bot.pending_deletions[(8, 70)]
+            data = f'del1:{request.request_id}:confirm'
+            with patch('client_manager.memory_write_transaction', side_effect=revoke_inside_lock) as lock:
+                reply = await self.dispatch_lookup_callback(data, preview, user=8)
+                self.assertIn('Request invalid or record changed', reply)
+                lock.assert_called_once()
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse(bot.pending_deletions)
+            os.environ[field] = '8'
+            self.assertEqual('', await self.dispatch_lookup_callback(data, preview, user=8))
+            self.assertEqual(path.read_bytes(), before)
+
     def chinese_lookup_store(self, *names):
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'lookup.xml'
         manager = ClientManager(str(path))
@@ -1591,7 +1764,7 @@ assert not bot.pending_deletions
         entered = asyncio.Event()
         finish = asyncio.Event()
 
-        async def deliver(text):
+        async def deliver(text, **kwargs):
             entered.set()
             await finish.wait()
 

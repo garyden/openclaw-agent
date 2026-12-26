@@ -124,10 +124,13 @@ class PendingDeletion:
     created_at: float
     expires_at: float
     armed: bool = False
+    preview_message_id: int | None = None
 
 
 pending_deletions: dict[tuple[int, int], PendingDeletion] = {}
 DELETE_TTL_SECONDS = 300
+DELETE_CALLBACK_PREFIX = "del1:"
+DELETE_CALLBACK_DATA = re.compile(r"del1:([A-Za-z0-9_-]{22}):(confirm|cancel)", re.ASCII)
 
 
 pending_client_lookups: dict[tuple[int, int], PendingClientLookup] = {}
@@ -908,7 +911,7 @@ async def apply_client_lookup_command(update: Update, context: ContextTypes.DEFA
             await complete_client_lookup(update, message, request, choice)
         finally:
             if request.preview_message_id is not None:
-                await clear_lookup_keyboard(context.bot, key[1], request.preview_message_id)
+                await clear_preview_keyboard(context.bot, key[1], request.preview_message_id)
 
 
 async def select_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -919,14 +922,13 @@ async def cancel_client_lookup_command(update: Update, context: ContextTypes.DEF
     await apply_client_lookup_command(update, context, selecting=False)
 
 
-def lookup_callback_action(update: Update):
-    """Verify the Telegram origin and bind the payload to a delivered preview."""
+def private_preview_callback(update: Update):
+    """Accept callbacks only from accessible previews authored by this bot."""
     query = getattr(update, "callback_query", None)
     if query is None or not isinstance(query.data, str) or query.inline_message_id is not None:
         return None
-    action = LOOKUP_CALLBACK_DATA.fullmatch(query.data)
     message = query.message
-    if (action is None or not isinstance(message, Message) or message.chat.type != "private"
+    if (not isinstance(message, Message) or message.chat.type != "private"
             or message.forward_origin is not None or message.sender_chat is not None
             or message.from_user is None or not message.from_user.is_bot):
         return None
@@ -935,12 +937,21 @@ def lookup_callback_action(update: Update):
             return None
     except RuntimeError:
         return None
+    return query
+
+
+def lookup_callback_action(update: Update):
+    """Bind the lookup payload to the delivered preview."""
+    query = private_preview_callback(update)
+    action = LOOKUP_CALLBACK_DATA.fullmatch(query.data) if query is not None else None
+    if action is None:
+        return None
     token, _, number = action.groups()
     choice = int(number) if number is not None else None
     key = pending_key(update)
     request = pending_client_lookups.get(key)
     if (request is None or not request.armed or request.token != token
-            or request.preview_message_id != message.message_id
+            or request.preview_message_id != query.message.message_id
             or (choice is not None and choice > len(request.choices))):
         return None
     return key, token, choice
@@ -951,11 +962,21 @@ def observe_lookup_callback_rejection(update: Update):
         client_lookup_authorized(update, callback=True)
 
 
-async def clear_lookup_keyboard(bot, chat_id: int, message_id: int):
+async def clear_preview_keyboard(bot, chat_id: int, message_id: int):
     try:
         await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
     except TelegramError:
         log_event("request_failed")
+
+
+async def finish_preview_callback(query, bot, chat_id: int | None, message_id: int | None, unavailable: str):
+    try:
+        await query.answer(None if message_id is not None else unavailable)
+    except TelegramError:
+        log_event("request_failed")
+    finally:
+        if message_id is not None:
+            await clear_preview_keyboard(bot, chat_id, message_id)
 
 
 async def handle_client_lookup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -973,13 +994,11 @@ async def handle_client_lookup_callback(update: Update, context: ContextTypes.DE
             # Keep the claim and final authorization check ahead of any UI await.
             await complete_client_lookup(update, query.message, request, choice, callback=True)
     finally:
-        try:
-            await query.answer(None if request is not None else "客户查询不可用。 / Client lookup unavailable.")
-        except TelegramError:
-            log_event("request_failed")
-        finally:
-            if request is not None:
-                await clear_lookup_keyboard(context.bot, key[1], request.preview_message_id)
+        await finish_preview_callback(
+            query, context.bot, key[1] if request is not None else None,
+            request.preview_message_id if request is not None else None,
+            "客户查询不可用。 / Client lookup unavailable.",
+        )
 
 
 async def generate_birthday_email_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1166,11 +1185,11 @@ def format_ambiguous_client_reply(client_name: str, resolution: dict) -> str:
     )
 
 
-def observe_client_delete_rejection(update: Update) -> str | None:
+def observe_client_delete_rejection(update: Update, *, callback=False) -> str | None:
     rejection = client_delete_rejection(update)
     user = getattr(update, "effective_user", None)
     chat = getattr(update, "effective_chat", None)
-    if (getattr(update, "message", None) is not None and getattr(user, "is_bot", None) is False
+    if ((callback or getattr(update, "message", None) is not None) and getattr(user, "is_bot", None) is False
             and type(getattr(user, "id", None)) is int and type(getattr(chat, "id", None)) is int):
         if rejection in {"owner_not_allowed", "deletion_not_allowed"} and allowed_chat(chat.id):
             for key in [key for key in pending_deletions if key[0] == user.id]:
@@ -1193,8 +1212,8 @@ async def require_client_delete(update: Update) -> bool:
     return False
 
 
-def client_delete_allowed(update: Update) -> bool:
-    return observe_client_delete_rejection(update) is None
+def client_delete_allowed(update: Update, *, callback=False) -> bool:
+    return observe_client_delete_rejection(update, callback=callback) is None
 
 
 async def delete_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1239,14 +1258,23 @@ async def prepare_delete_client(update: Update, client_name: str) -> bool:
     request = PendingDeletion(token_urlsafe(16), *key, identity.client_id, identity.fingerprint,
                               identity.display_name, created_at, created_at + DELETE_TTL_SECONDS)
     pending_deletions[key] = request
+    preview_options = {}
+    if getattr(update.effective_chat, "type", None) == "private":
+        prefix = f"{DELETE_CALLBACK_PREFIX}{request.request_id}:"
+        preview_options["reply_markup"] = InlineKeyboardMarkup([[
+            InlineKeyboardButton("确认删除 / Confirm Delete", callback_data=prefix + "confirm"),
+            InlineKeyboardButton("取消 / Cancel", callback_data=prefix + "cancel"),
+        ]])
+    preview = None
     delivered = False
     report_failure = False
     try:
-        await update.message.reply_text(
+        preview = await update.message.reply_text(
             f"永久删除此客户？ / Permanently delete this client?\n{request.display_name}\n\n"
             "五分钟内有效。 / Expires in five minutes.\n"
             f"/confirm_delete_client {request.request_id}\n"
-            f"/cancel_delete_client {request.request_id}"
+            f"/cancel_delete_client {request.request_id}",
+            **preview_options,
         )
         delivered = True
     except Exception:
@@ -1255,7 +1283,8 @@ async def prepare_delete_client(update: Update, client_name: str) -> bool:
         if pending_deletions.get(key) is request:
             allowed = client_delete_allowed(update)
             if delivered and allowed and monotonic() < request.expires_at:
-                pending_deletions[key] = replace(request, armed=True)
+                message_id = preview.message_id if preview_options and isinstance(preview, Message) else None
+                pending_deletions[key] = replace(request, armed=True, preview_message_id=message_id)
             else:
                 pending_deletions.pop(key, None)
                 report_failure = not delivered and allowed
@@ -1264,36 +1293,30 @@ async def prepare_delete_client(update: Update, client_name: str) -> bool:
     return True
 
 
-async def match_deletion_request(update: Update, command: str) -> PendingDeletion | None:
-    if not await require_client_delete(update):
-        return None
-    key = pending_key(update)
+def claim_deletion_request(key, token: str, *, confirming: bool, preview_message_id: int | None = None):
+    """Consume one matching request before either entry point awaits or mutates."""
     request = pending_deletions.get(key)
     if request is not None and monotonic() >= request.expires_at:
         del pending_deletions[key]
         request = None
-    parts = (update.message.text or "").split()
-    if len(parts) != 2:
-        await update.message.reply_text(f"请使用预览中的请求编号。 / Use /{command} <request_id>.")
-        return None
     if (request is None or key != (request.user_id, request.chat_id)
-            or request.request_id != parts[1]):
-        await update.message.reply_text("没有匹配的删除请求。 / No client deletion matches this request.")
-        return None
-    return request
+            or request.request_id != token
+            or (preview_message_id is not None and request.preview_message_id != preview_message_id)):
+        return "unavailable", None
+    if (confirming or preview_message_id is not None) and not request.armed:
+        return "unarmed", None
+    del pending_deletions[key]
+    return "claimed", request
 
 
-async def confirm_delete_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    request = await match_deletion_request(update, "confirm_delete_client")
-    if request is None:
+async def complete_deletion_request(update: Update, message: Message, request: PendingDeletion,
+                                    *, confirming: bool, callback=False):
+    if not confirming:
+        await message.reply_text("已取消删除。 / Client deletion canceled.")
         return
-    if not request.armed:
-        await update.message.reply_text("请等待删除预览送达。 / Wait for the deletion preview.")
-        return
-    del pending_deletions[(request.user_id, request.chat_id)]
 
     def may_delete():
-        return client_delete_allowed(update) and monotonic() < request.expires_at
+        return client_delete_allowed(update, callback=callback) and monotonic() < request.expires_at
 
     try:
         deleted = crm.delete_client_if_unchanged(request.client_id, request.fingerprint,
@@ -1302,28 +1325,92 @@ async def confirm_delete_client_command(update: Update, context: ContextTypes.DE
         deleted = False
     except Exception:
         log_event("request_failed")
-        await update.message.reply_text(
+        await message.reply_text(
             "请先核对客户列表，再发起新的删除请求。 / Verify the client list before starting a new deletion."
         )
         return
 
     if deleted:
         try:
-            await update.message.reply_text("客户已删除。 / Client deleted.")
+            await message.reply_text("客户已删除。 / Client deleted.")
         except Exception:
             log_event("request_failed")
-            await update.message.reply_text("请核对客户列表。 / Verify the current client list.")
+            await message.reply_text("请核对客户列表。 / Verify the current client list.")
     else:
-        await update.message.reply_text(
+        await message.reply_text(
             "请求已失效或记录已变化，请重新预览。 / Request invalid or record changed. Start a new preview."
         )
 
 
+async def apply_deletion_command(update: Update, context: ContextTypes.DEFAULT_TYPE, *, confirming: bool):
+    if not await require_client_delete(update):
+        return
+    parts = (update.message.text or "").split()
+    if len(parts) != 2:
+        command = "confirm_delete_client" if confirming else "cancel_delete_client"
+        await update.message.reply_text(f"请使用预览中的请求编号。 / Use /{command} <request_id>.")
+        return
+    key = pending_key(update)
+    status, request = claim_deletion_request(key, parts[1], confirming=confirming)
+    if status == "unarmed":
+        await update.message.reply_text("请等待删除预览送达。 / Wait for the deletion preview.")
+    elif request is None:
+        await update.message.reply_text("没有匹配的删除请求。 / No client deletion matches this request.")
+    else:
+        try:
+            await complete_deletion_request(update, update.message, request, confirming=confirming)
+        finally:
+            if request.preview_message_id is not None:
+                await clear_preview_keyboard(context.bot, key[1], request.preview_message_id)
+
+
+async def confirm_delete_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await apply_deletion_command(update, context, confirming=True)
+
+
 async def cancel_delete_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    request = await match_deletion_request(update, "cancel_delete_client")
-    if request is not None:
-        del pending_deletions[(request.user_id, request.chat_id)]
-        await update.message.reply_text("已取消删除。 / Client deletion canceled.")
+    await apply_deletion_command(update, context, confirming=False)
+
+
+def deletion_callback_action(update: Update):
+    query = private_preview_callback(update)
+    action = DELETE_CALLBACK_DATA.fullmatch(query.data) if query is not None else None
+    if action is None:
+        return None
+    token, operation = action.groups()
+    key = pending_key(update)
+    request = pending_deletions.get(key)
+    if (request is None or not request.armed or request.request_id != token
+            or request.preview_message_id != query.message.message_id):
+        return None
+    return key, token, operation == "confirm"
+
+
+def observe_deletion_callback_rejection(update: Update):
+    if deletion_callback_action(update) is not None:
+        observe_client_delete_rejection(update, callback=True)
+
+
+async def handle_deletion_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query is None:
+        return
+    action = deletion_callback_action(update)
+    request = None
+    if action is not None and client_delete_allowed(update, callback=True):
+        key, token, confirming = action
+        _, request = claim_deletion_request(key, token, confirming=confirming,
+                                            preview_message_id=query.message.message_id)
+    try:
+        if request is not None:
+            # The locked authorization and mutation run before callback acknowledgment.
+            await complete_deletion_request(update, query.message, request, confirming=confirming, callback=True)
+    finally:
+        await finish_preview_callback(
+            query, context.bot, request.chat_id if request is not None else None,
+            request.preview_message_id if request is not None else None,
+            "删除请求不可用。 / Deletion request unavailable.",
+        )
 
 
 async def transcribe_voice_file(file_path, *, allow_tour_number=False, may_submit=None) -> str:
@@ -2380,6 +2467,10 @@ def main():
         app.add_handler(CommandHandler(
             "cancel_client_lookup", crm_user_only(cancel_client_lookup_command, command_name="cancel_client_lookup"),
             filters=filters.UpdateType.MESSAGE,
+        ))
+        app.add_handler(CallbackQueryHandler(
+            crm_user_only(handle_deletion_callback, on_rejection=observe_deletion_callback_rejection),
+            pattern="^" + re.escape(DELETE_CALLBACK_PREFIX),
         ))
         app.add_handler(CommandHandler(
             "delete_client",
