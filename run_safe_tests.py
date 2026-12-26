@@ -74,7 +74,7 @@ def main():
     names = [
         'test_agent_profile', 'test_bot_client_import', 'test_bot_daily_brief',
         'test_bot_email_draft', 'test_bot_safe_client_actions', 'test_bot_tour',
-        'test_bot_voice_parser', 'test_client_importer', 'test_client_manager',
+        'test_bot_voice_parser', 'test_client_importer', 'test_client_manager', 'test_excel_sync',
         'test_client_reference', 'test_crm_storage', 'test_production_client_id_migration',
         'test_daily_brief', 'test_email_generator', 'test_voice_transcription', 'test_chinese_name_matcher',
         'test_email_sender', 'test_tour', 'test_stabilization', 'test_crm_logging', 'test_natural_crm', 'test_followup_queries', 'test_telegram_crm_dispatch', 'test_voice_draft_diagnostics', 'test_environment_isolation',
