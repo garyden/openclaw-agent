@@ -127,6 +127,19 @@ class ExcelSyncTest(unittest.TestCase):
         self.assertTrue(blank.ready)
         self.assertFalse(blank.updates)
 
+    def test_planner_canonicalizes_edited_line_endings_and_preserves_originals(self):
+        original = record(name="Synthetic Client", notes="Old\r\nline\rtext")
+        data, baseline = sync.export_workbook((original,))
+        unchanged = sync.read_workbook(edit(data, {("Clients", "L2"): "Old\nline\ntext"}))
+        plan = sync.plan_merge(unchanged, baseline, (original,))
+        self.assertTrue(plan.ready)
+        self.assertFalse(plan.updates)
+
+        edited = sync.read_workbook(edit(data, {("Clients", "L2"): "New\r\nline\rtext"}))
+        plan = sync.plan_merge(edited, baseline, (original,))
+        self.assertEqual(plan.updates[0].fields,
+                         (sync.FieldChange("notes", "Old\r\nline\rtext", "New\nline\ntext"),))
+
     def test_bad_identity_duplicate_or_edited_value_blocks_entire_plan(self):
         for changes in (
             {"A2": str(uuid4())}, {"B2": "different"}, {"A2": "NEW"},

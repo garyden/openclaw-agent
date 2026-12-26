@@ -1,6 +1,7 @@
 """Atomic XML persistence shared by the CRM and legacy memory commands."""
 
 import os
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 import stat
@@ -101,8 +102,9 @@ def create_memory_file(path: Path) -> bool:
                         create=True)
 
 
-def write_memory(path: Path, content: bytes, *, production=False, create=False, durable=False) -> bool:
-    """Atomically persist XML while the caller holds its write lock."""
+def write_memory(path: Path, content: bytes, *, production=False, create=False, durable=False,
+                 before_replace: Callable[[], None] | None = None) -> bool:
+    """Atomically persist XML under the caller's lock, with an optional replacement guard."""
     with tempfile.NamedTemporaryFile('wb', delete=False, dir=path.parent) as output:
         temporary = Path(output.name)
         try:
@@ -119,6 +121,8 @@ def write_memory(path: Path, content: bytes, *, production=False, create=False, 
                 except FileExistsError:
                     return False
             else:
+                if before_replace is not None:
+                    before_replace()
                 os.replace(temporary, path)
             if durable:
                 try:

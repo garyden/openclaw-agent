@@ -33,6 +33,7 @@ MAX_ENTRIES = 32
 MAX_CELL_LENGTH = 4096
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{24}")
 _CELL_REF = re.compile(r"([A-Z]{1,2})([1-9][0-9]{0,3})")
+_INVALID_XML_CHAR = re.compile(r"[\ud800-\udfff\ufffe\uffff]")
 _ALLOWED_PART = re.compile(
     r"(?:\[Content_Types\]\.xml|_rels/\.rels|docProps/(?:app|core)\.xml|"
     r"xl/(?:workbook\.xml|styles\.xml|sharedStrings\.xml|theme/theme1\.xml|"
@@ -366,6 +367,10 @@ def read_workbook(data: bytes) -> UploadedWorkbook:
             workbook.close()
 
 
+def _line_endings(value: str) -> str:
+    return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _edited_value(field, value):
     if field in DATE_FIELDS:
         if isinstance(value, datetime):
@@ -377,9 +382,10 @@ def _edited_value(field, value):
         if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value.strip()):
             return date.fromisoformat(value.strip()).isoformat()
         raise ValueError
-    if not isinstance(value, str) or len(value) > MAX_CELL_LENGTH or ILLEGAL_CHARACTERS_RE.search(value):
+    if (not isinstance(value, str) or len(value) > MAX_CELL_LENGTH
+            or ILLEGAL_CHARACTERS_RE.search(value) or _INVALID_XML_CHAR.search(value)):
         raise ValueError
-    value = value.strip()
+    value = _line_endings(value).strip()
     if field == "status":
         value = value.casefold()
         if value not in VALID_STATUSES:
@@ -399,7 +405,9 @@ def _row_edits(row, original, errors):
                 errors.append(f"Row {row.number}: clear_fields requires a blank {field} cell.")
             else:
                 edits[field] = ""
-        elif not _blank(raw) and raw != prior:
+        elif not _blank(raw) and (
+            not isinstance(raw, str) or _line_endings(raw) != _line_endings(prior)
+        ):
             try:
                 edits[field] = _edited_value(field, raw)
             except ValueError:
@@ -432,6 +440,54 @@ def _check_duplicates(current, updates, new_clients):
                      for field in keys if (key := _duplicate_key(field, record[field])))
     return tuple(f"Duplicate {field} in proposed records."
                  for field in keys if any(item[0] == field and counts[item] > 1 for item in check))
+
+
+def validate_merge_plan(plan: MergePlan) -> None:
+    """Reject blocked, malformed, mutable, or noncanonical write proposals."""
+    if (type(plan) is not MergePlan or type(plan.export_id) is not str
+            or not _TOKEN.fullmatch(plan.export_id)
+            or any(type(items) is not tuple for items in (plan.updates, plan.new_clients, plan.errors, plan.conflicts))
+            or not plan.ready or len(plan.updates) + len(plan.new_clients) > MAX_ROWS):
+        raise WorkbookError("Invalid or blocked Excel merge plan.")
+    seen = set()
+    for update in plan.updates:
+        if (type(update) is not Update or type(update.client_id) is not str
+                or uuid_key(update.client_id) != update.client_id or update.client_id in seen
+                or type(update.fields) is not tuple or not 0 < len(update.fields) <= len(FIELDS)):
+            raise WorkbookError("Invalid Excel merge identity or field changes.")
+        seen.add(update.client_id)
+        changed_fields = set()
+        for change in update.fields:
+            if (type(change) is not FieldChange or type(change.field) is not str
+                    or change.field not in FIELDS or change.field in changed_fields
+                    or type(change.expected) is not str or type(change.value) is not str
+                    or change.value == change.expected):
+                raise WorkbookError("Invalid Excel merge field change.")
+            changed_fields.add(change.field)
+            _require_canonical_edit(change.field, change.value)
+    for values in plan.new_clients:
+        if type(values) is not tuple or len(values) != len(FIELDS):
+            raise WorkbookError("Invalid Excel merge client fields.")
+        for field, value in zip(FIELDS, values, strict=True):
+            _require_canonical_edit(field, value)
+
+
+def _require_canonical_edit(field: str, value: str) -> None:
+    if type(value) is str:
+        if value == "" and field in CLEARABLE:
+            return
+        if value:
+            try:
+                if _edited_value(field, value) == value:
+                    return
+            except ValueError:
+                pass
+    raise WorkbookError("Invalid Excel merge field value.")
+
+
+def validate_merge_duplicates(plan: MergePlan, rows: tuple[SnapshotRow, ...]) -> None:
+    if _check_duplicates(_snapshot_index(rows), plan.updates, plan.new_clients):
+        raise WorkbookError("Excel merge would create duplicate client records.")
 
 
 def plan_merge(upload: UploadedWorkbook, baseline: ExportBaseline, current_rows,

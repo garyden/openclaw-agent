@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from io import BytesIO
 
 import re
 import xml.etree.ElementTree as ET
 from difflib import get_close_matches
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from app_config import read_app_env, resolve_memory_path, validate_production_memory
 from client_identity import (
@@ -14,6 +15,9 @@ from client_identity import (
     parse_memory_xml, uuid_key,
 )
 from crm_storage import create_memory_file, memory_write_transaction, write_memory
+
+if TYPE_CHECKING:
+    from excel_sync import MergePlan, SnapshotRow
 
 VALID_STATUSES = {
     "new_lead",
@@ -131,6 +135,14 @@ FIELD_ALIASES = {
     "followup": "next_followup",
     "next_follow_up": "next_followup",
 }
+
+
+class ExcelSyncError(RuntimeError):
+    """The Excel batch was rejected before replacement."""
+
+
+class ExcelSyncOutcomeUncertain(ExcelSyncError):
+    """Replacement may have occurred. Inspect the store before any new plan."""
 
 
 class ClientManager:
@@ -345,6 +357,116 @@ class ClientManager:
             if prepared:
                 self._save_root(root)
             return prepared
+
+    def _require_excel_sync_environment(self) -> None:
+        if self._production or read_app_env() == "production":
+            raise ExcelSyncError("Excel synchronization is unavailable in Production.")
+
+    def _excel_sync_snapshot(self, root):
+        from excel_sync import SnapshotRow
+
+        if root.tag != "memory":
+            raise ExcelSyncError("Invalid CRM XML root for Excel synchronization.")
+        records = root.findall("clients/client")
+        counts = client_id_counts(records)
+        by_id = {}
+        rows = []
+        for record in records:
+            client_id = record.get("id")
+            if not client_id or uuid_key(client_id) != client_id or counts[client_id] != 1:
+                raise ExcelSyncError("Excel synchronization requires valid, unique client UUIDs.")
+            fields = {}
+            for node in record:
+                if node.tag in CLIENT_FIELDS:
+                    if node.tag in fields or len(node):
+                        raise ExcelSyncError("Excel synchronization found an ambiguous client field.")
+                    fields[node.tag] = node.text or ""
+            by_id[client_id] = record
+            rows.append(SnapshotRow(client_id, tuple(fields.get(field, "") for field in CLIENT_FIELDS)))
+        return by_id, tuple(rows)
+
+    def _serialize_excel_sync(self, root: ET.Element) -> bytes:
+        original = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        # Literal CRs in element text and tails would be normalized by the XML
+        # parser. Character references preserve the existing parsed values.
+        content = original.replace(b"\r", b"&#13;") + b"\n"
+        round_trip = parse_memory_xml(BytesIO(content)).getroot()
+        if ET.tostring(round_trip, encoding="utf-8", xml_declaration=True) != original:
+            raise ExcelSyncError("Excel synchronization XML would change on re-read.")
+        return content
+
+    def read_excel_sync_snapshot(self) -> tuple[SnapshotRow, ...]:
+        """Read canonical UUIDs and exact field text from a single XML snapshot."""
+        try:
+            self._require_excel_sync_environment()
+            return self._excel_sync_snapshot(self._load_root())[1]
+        except ExcelSyncError:
+            raise
+        except Exception:
+            raise ExcelSyncError("Could not read the Excel synchronization snapshot.") from None
+
+    def apply_excel_merge_plan(self, plan: MergePlan, *, may_apply: Callable[[], bool]) -> tuple[int, int]:
+        """Apply an approved plan once per call. Return updated and added counts."""
+        from excel_sync import WorkbookError, validate_merge_duplicates, validate_merge_plan
+
+        replacement_possible = False
+
+        def before_replace():
+            nonlocal replacement_possible
+            if may_apply() is not True:
+                raise ExcelSyncError("Excel synchronization authorization was revoked.")
+            replacement_possible = True
+
+        try:
+            self._require_excel_sync_environment()
+            validate_merge_plan(plan)
+            if not callable(may_apply):
+                raise ExcelSyncError("Excel synchronization requires an authorization check.")
+            if not plan.updates and not plan.new_clients:
+                return 0, 0
+            path = Path(self.xml_path)
+            with memory_write_transaction(path):
+                root = self._load_root()
+                records, snapshot = self._excel_sync_snapshot(root)
+                for update in plan.updates:
+                    record = records.get(update.client_id)
+                    if record is None:
+                        raise ExcelSyncError("Excel synchronization target is missing.")
+                    for change in update.fields:
+                        if (record.findtext(change.field) or "") != change.expected:
+                            raise ExcelSyncError("Excel synchronization target has changed.")
+                validate_merge_duplicates(plan, snapshot)
+
+                for update in plan.updates:
+                    record = records[update.client_id]
+                    for change in update.fields:
+                        node = record.find(change.field)
+                        if node is None:
+                            node = ET.SubElement(record, change.field)
+                        node.text = change.value
+                if plan.new_clients:
+                    parent = self._get_or_create_clients_node(root)
+                    used_ids = set(records)
+                    for values in plan.new_clients:
+                        client_id = new_client_id(used_ids)
+                        used_ids.add(client_id)
+                        record = ET.SubElement(parent, "client", id=client_id)
+                        self._write_client_fields(record, dict(zip(CLIENT_FIELDS, values, strict=True)))
+                content = self._serialize_excel_sync(root)
+                write_memory(path, content, durable=True, before_replace=before_replace)
+            return len(plan.updates), len(plan.new_clients)
+        except Exception as error:
+            if replacement_possible:
+                raise ExcelSyncOutcomeUncertain(
+                    "Excel synchronization replacement may have occurred. Verify the CRM before retrying."
+                ) from None
+            if isinstance(error, ExcelSyncError):
+                raise
+            if isinstance(error, WorkbookError):
+                raise ExcelSyncError(str(error)) from None
+            if isinstance(error, TimeoutError):
+                raise ExcelSyncError("Excel synchronization lock timed out.") from None
+            raise ExcelSyncError("Excel synchronization failed before replacement.") from None
 
     def resolve_client_identity(self, name: str) -> ClientIdentity | None:
         """Internal lookup by exact normalized name, without prefix fallback."""

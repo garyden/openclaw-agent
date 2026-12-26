@@ -17,7 +17,8 @@ import backfill_client_ids as maintenance
 import crm_storage as storage
 from app_config import ConfigurationError, validate_production_memory
 from client_identity import ClientIdentityError, record_fingerprint
-from client_manager import ClientManager
+from client_manager import ClientManager, ExcelSyncError, ExcelSyncOutcomeUncertain
+from excel_sync import FIELDS, FieldChange, MergePlan, Update, export_workbook, plan_merge, read_workbook
 from memory_manager import append_fact, append_property, load_memory, load_properties
 
 
@@ -34,6 +35,239 @@ class CRMStorageTest(unittest.TestCase):
     def backfill(self, path, *, apply=False):
         with patch('app_config.BASE_DIR', self.root.parent):
             return maintenance.backfill_client_ids(path, apply=apply)
+
+    def excel_batch(self, crm, *, additions=(), fields=()):
+        snapshot = crm.read_excel_sync_snapshot()
+        data, baseline = export_workbook(snapshot)
+        noop = plan_merge(read_workbook(data), baseline, snapshot)
+        self.assertTrue(noop.ready)
+        self.assertEqual(noop.updates, ())
+        updates = (Update(snapshot[0].client_id, tuple(fields)),) if fields else ()
+        new_clients = tuple(tuple(name if field == 'name' else 'new_lead' if field == 'status' else ''
+                                  for field in FIELDS) for name in additions)
+        return MergePlan(baseline.export_id, updates, new_clients)
+
+    def test_excel_sync_snapshot_and_atomic_batch_preserve_unrelated_xml(self):
+        crm = ClientManager()
+        crm.add_client('Synthetic A', notes='Original', phone='0123')
+        crm.add_client('Synthetic B', notes='Preserve')
+        root = ET.parse(self.path).getroot()
+        first = root.find('clients/client')
+        first.set('legacy', 'keep')
+        ET.SubElement(first, 'custom').text = ' Preserve inner whitespace '
+        first.find('phone').text = ' 0123 '
+        first.find('notes').set('format', 'legacy')
+        ET.SubElement(root, 'other').text = ' Preserve section '
+        root.append(ET.Comment('preserve comment'))
+        self.path.write_bytes(ET.tostring(root))
+        with patch.object(crm, '_load_root', wraps=crm._load_root) as load:
+            snapshot = crm.read_excel_sync_snapshot()
+            load.assert_called_once()
+        self.assertEqual(snapshot[0].values[FIELDS.index('phone')], ' 0123 ')
+        plan = self.excel_batch(crm, additions=('Synthetic C', 'Synthetic D'),
+                                fields=(FieldChange('notes', 'Original', 'Reviewed'),))
+        replace = storage.os.replace
+        sequence = []
+
+        def authorize():
+            sequence.append('authorization')
+            return True
+
+        def replace_once(*args):
+            sequence.append('replacement')
+            return replace(*args)
+
+        with patch.object(storage.os, 'replace', side_effect=replace_once) as replacement:
+            self.assertEqual(crm.apply_excel_merge_plan(plan, may_apply=authorize), (1, 2))
+            replacement.assert_called_once()
+        self.assertEqual(sequence, ['authorization', 'replacement'])
+        rows = crm.read_excel_sync_snapshot()
+        self.assertEqual(len({row.client_id for row in rows}), 4)
+        self.assertEqual(rows[1], snapshot[1])
+        self.assertEqual(rows[0].client_id, snapshot[0].client_id)
+        after = ET.parse(self.path).getroot()
+        first = after.find('clients/client')
+        self.assertEqual(first.get('legacy'), 'keep')
+        self.assertEqual(first.findtext('custom'), ' Preserve inner whitespace ')
+        self.assertEqual(first.findtext('phone'), ' 0123 ')
+        self.assertEqual(first.find('notes').get('format'), 'legacy')
+        self.assertEqual(first.findtext('notes'), 'Reviewed')
+        self.assertEqual(after.findtext('other'), ' Preserve section ')
+        self.assertIn(b'<!--preserve comment-->', self.path.read_bytes())
+
+    def test_excel_sync_reloads_after_contending_writer_and_preserves_unedited_fields(self):
+        for field in ('notes', 'phone'):
+            with self.subTest(field=field):
+                path = self.root / f'excel-{field}.xml'
+                writer, sync = ClientManager(path), ClientManager(path)
+                writer.add_client('Synthetic Client', notes='Original', phone='0123')
+                plan = self.excel_batch(sync, additions=('Synthetic Addition',),
+                                        fields=(FieldChange('notes', 'Original', 'Reviewed'),))
+
+                def apply():
+                    if field == 'notes':
+                        with self.assertRaisesRegex(ExcelSyncError, 'target has changed'):
+                            sync.apply_excel_merge_plan(plan, may_apply=lambda: True)
+                    else:
+                        self.assertEqual(sync.apply_excel_merge_plan(plan, may_apply=lambda: True), (1, 1))
+
+                value = 'Concurrent note' if field == 'notes' else '0456'
+                self.run_contending_writers(lambda: writer.update_client('Synthetic Client', **{field: value}),
+                                            apply, writer, '_load_root')
+                current = sync.get_client('Synthetic Client')
+                self.assertEqual(current[field], value)
+                self.assertEqual(len(sync.list_clients()), 1 if field == 'notes' else 2)
+                if field == 'phone':
+                    self.assertEqual(current['notes'], 'Reviewed')
+
+    def test_excel_sync_rejects_invalid_plans_and_allows_empty_plan_without_lock(self):
+        crm = ClientManager()
+        crm.add_client('Synthetic Client')
+        plan = self.excel_batch(crm)
+        client_id = crm.read_excel_sync_snapshot()[0].client_id
+        before = self.path.read_bytes()
+        with patch('client_manager.memory_write_transaction') as lock:
+            self.assertEqual(crm.apply_excel_merge_plan(plan, may_apply=lambda: True), (0, 0))
+            for invalid in (MergePlan(plan.export_id, errors=('blocked',)),
+                            MergePlan(plan.export_id, new_clients=[plan.new_clients]),
+                            MergePlan(plan.export_id, new_clients=(('invalid',),)),
+                            MergePlan(plan.export_id, updates=(
+                                Update(client_id, (FieldChange('notes', '', '\uffff'),)),)),
+                            MergePlan(plan.export_id, updates=(
+                                Update(client_id, (FieldChange('last_contact', '', '2026-02-30'),)),)),
+                            MergePlan(plan.export_id, updates=(Update('invalid', (FieldChange('name', 'a', 'b'),)),))):
+                with self.subTest(plan_type=type(invalid)), self.assertRaises(ExcelSyncError):
+                    crm.apply_excel_merge_plan(invalid, may_apply=lambda: True)
+            lock.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_excel_sync_does_not_update_a_recreated_name(self):
+        crm = ClientManager()
+        crm.add_client('Synthetic Client')
+        plan = self.excel_batch(crm, additions=('Unapproved Partial Addition',),
+                                fields=(FieldChange('notes', '', 'Reviewed'),))
+        crm.delete_client('Synthetic Client')
+        crm.add_client('Synthetic Client')
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ExcelSyncError, 'target is missing'):
+            crm.apply_excel_merge_plan(plan, may_apply=lambda: True)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_excel_sync_rejects_invalid_root_and_ambiguous_known_fields(self):
+        crm = ClientManager()
+        crm.add_client('Synthetic Client')
+        crm.add_client('Unrelated Client')
+        plan = self.excel_batch(crm, fields=(FieldChange('notes', '', 'Reviewed'),))
+        original = self.path.read_bytes()
+        for malformed in ('root', 'duplicate', 'nested'):
+            with self.subTest(malformed=malformed):
+                root = ET.fromstring(original)
+                unrelated = root.findall('clients/client')[1]
+                if malformed == 'root':
+                    root.tag = 'not-memory'
+                elif malformed == 'duplicate':
+                    ET.SubElement(unrelated, 'email').text = 'duplicate@example.test'
+                else:
+                    ET.SubElement(unrelated.find('notes'), 'nested').text = 'Ambiguous field value'
+                content = ET.tostring(root)
+                self.path.write_bytes(content)
+                match = 'ambiguous client field' if malformed != 'root' else 'snapshot'
+                with self.assertRaisesRegex(ExcelSyncError, match):
+                    crm.read_excel_sync_snapshot()
+                with patch.object(storage.os, 'replace') as replace, self.assertRaises(ExcelSyncError):
+                    crm.apply_excel_merge_plan(plan, may_apply=lambda: True)
+                replace.assert_not_called()
+                self.assertEqual(self.path.read_bytes(), content)
+
+    def test_excel_sync_round_trip_preserves_carriage_returns_outside_edited_fields(self):
+        crm = ClientManager()
+        crm.add_client('Synthetic Client', notes='Previous', requirements='Line-marker-end')
+        root = ET.parse(self.path).getroot()
+        row = root.find('clients/client')
+        row.set('custom', 'A\rB')
+        custom = ET.SubElement(row, 'custom')
+        custom.text = 'custom-marker-text'
+        custom.tail = 'custom-marker-tail'
+        content = ET.tostring(root).replace(b'-marker-', b'&#13;\n')
+        self.path.write_bytes(content)
+        plan = self.excel_batch(crm, fields=(FieldChange('notes', 'Previous', 'Edited\nvalue'),))
+
+        self.assertEqual(crm.apply_excel_merge_plan(plan, may_apply=lambda: True), (1, 0))
+        persisted = ET.parse(self.path).find('clients/client')
+        self.assertEqual(persisted.findtext('notes'), 'Edited\nvalue')
+        self.assertEqual(persisted.findtext('requirements'), 'Line\r\nend')
+        self.assertEqual(persisted.get('custom'), 'A\rB')
+        self.assertEqual(persisted.findtext('custom'), 'custom\r\ntext')
+        self.assertEqual(persisted.find('custom').tail, 'custom\r\ntail')
+
+    def test_excel_sync_rejects_duplicates_revocation_and_invalid_uuid_without_replacement(self):
+        crm = ClientManager()
+        crm.add_client('Synthetic Client', phone='0123')
+        reviewed = self.excel_batch(crm, additions=('Synthetic Addition',),
+                                    fields=(FieldChange('notes', '', 'Reviewed'),))
+        crm.add_client('Synthetic Addition')
+        before = self.path.read_bytes()
+        with patch.object(storage.os, 'replace') as replace:
+            with self.assertRaisesRegex(ExcelSyncError, 'duplicate client'):
+                crm.apply_excel_merge_plan(reviewed, may_apply=lambda: True)
+            plan = self.excel_batch(crm, additions=('Another Client',),
+                                    fields=(FieldChange('notes', '', 'Reviewed'),))
+            with self.assertRaisesRegex(ExcelSyncError, 'authorization was revoked'):
+                crm.apply_excel_merge_plan(plan, may_apply=lambda: False)
+            replace.assert_not_called()
+            self.assertEqual(self.path.read_bytes(), before)
+
+        root = ET.parse(self.path).getroot()
+        first, second = root.findall('clients/client')
+        second.set('id', first.get('id').upper())
+        invalid = ET.tostring(root)
+        self.path.write_bytes(invalid)
+        with self.assertRaisesRegex(ExcelSyncError, 'valid, unique'):
+            crm.read_excel_sync_snapshot()
+        with self.assertRaisesRegex(ExcelSyncError, 'valid, unique'):
+            crm.apply_excel_merge_plan(plan, may_apply=lambda: True)
+        self.assertEqual(self.path.read_bytes(), invalid)
+
+    def test_excel_sync_uuid_retry_exhaustion_aborts_whole_batch(self):
+        crm = ClientManager()
+        crm.add_client('Synthetic Client')
+        plan = self.excel_batch(crm, additions=('Synthetic A', 'Synthetic B'),
+                                fields=(FieldChange('notes', '', 'Reviewed'),))
+        before = self.path.read_bytes()
+        existing = UUID(crm.read_excel_sync_snapshot()[0].client_id)
+        allocated = UUID('00000000-0000-4000-8000-000000000001')
+        with patch('client_identity.uuid4', side_effect=[existing, allocated] + [allocated] * 32) as generate:
+            with self.assertRaises(ExcelSyncError):
+                crm.apply_excel_merge_plan(plan, may_apply=lambda: True)
+            self.assertEqual(generate.call_count, 34)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(crm.apply_excel_merge_plan(plan, may_apply=lambda: True), (1, 2))
+
+    def test_excel_sync_classifies_failures_without_retry_or_restore(self):
+        crm = ClientManager()
+        crm.add_client('Synthetic Client')
+        plan = self.excel_batch(crm, additions=('Synthetic Addition',))
+        before = self.path.read_bytes()
+        with storage.memory_write_transaction(self.path), patch.object(storage, 'LOCK_TIMEOUT_SECONDS', 0):
+            with self.assertRaisesRegex(ExcelSyncError, 'lock timed out'):
+                crm.apply_excel_merge_plan(plan, may_apply=lambda: True)
+        with patch.object(storage.os, 'fsync', side_effect=OSError('private synthetic failure')):
+            with self.assertRaisesRegex(ExcelSyncError, 'before replacement'):
+                crm.apply_excel_merge_plan(plan, may_apply=lambda: True)
+        self.assertEqual(self.path.read_bytes(), before)
+        replace = storage.os.replace
+
+        def replace_then_fail(*args):
+            replace(*args)
+            raise OSError('private synthetic failure')
+
+        with patch.object(storage.os, 'replace', side_effect=replace_then_fail) as replacement:
+            with self.assertRaisesRegex(ExcelSyncOutcomeUncertain, 'may have occurred'):
+                crm.apply_excel_merge_plan(plan, may_apply=lambda: True)
+            replacement.assert_called_once()
+        self.assertEqual(len(crm.read_excel_sync_snapshot()), 2)
+        with storage.memory_write_transaction(self.path):
+            self.assertEqual(len(crm.list_clients()), 2)
 
     def run_contending_writers(self, first, second, pause_target, pause_name):
         """Pause the first writer after its first load until the second hits the lock."""
