@@ -15,6 +15,7 @@ from xml.etree import ElementTree
 from unittest.mock import AsyncMock, patch
 
 from telegram import CallbackQuery, Chat, Document, Message, MessageEntity, Update, User, Voice
+from telegram.error import NetworkError
 from telegram.ext import Application, ApplicationBuilder, CommandHandler, ExtBot, filters
 
 from client_manager import ClientManager
@@ -180,6 +181,198 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
               patch('bot.transcribe_voice_file', return_value=f'Get client {name}'),
               patch('bot.extract_voice_intent_with_openai', return_value={'intent': 'get_client'})):
             return await self.dispatch(None, voice=True, **kwargs)
+
+    def lookup_preview_message(self, message_id=500, chat=70, chat_type=Chat.PRIVATE, author=None):
+        message = Message(message_id, datetime(2026, 11, 14, tzinfo=timezone.utc),
+                          Chat(chat, chat_type), from_user=author or self.app.bot.bot)
+        message.set_bot(self.app.bot)
+        return message
+
+    async def dispatch_lookup_callback(self, data, message, *, user=7, inline_message_id=None):
+        self.number += 1
+        self.reply.reset_mock()
+        query = CallbackQuery(str(self.number), User(user, 'Synthetic User', False), 'synthetic-chat',
+                              message=message, inline_message_id=inline_message_id, data=data)
+        query.set_bot(self.app.bot)
+        update = Update(self.number, callback_query=query)
+        update.set_bot(self.app.bot)
+        await self.app.process_update(update)
+        return ''.join(call.args[0] for call in self.reply.await_args_list)
+
+    async def test_lookup_buttons_and_slash_share_one_claim(self):
+        import bot
+
+        preview = self.lookup_preview_message()
+        self.reply.return_value = preview
+        entered = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def acknowledge(*args, **kwargs):
+            entered.set()
+            await resume.wait()
+
+        with (patch.object(CallbackQuery, 'answer', new=AsyncMock(side_effect=acknowledge)),
+              patch.object(ExtBot, 'edit_message_reply_markup', new_callable=AsyncMock) as edit,
+              patch.object(self.crm, 'read_selected_client', wraps=self.crm.read_selected_client) as read):
+            text = await self.voice_lookup('John Smyth')
+            request = bot.pending_client_lookups[(7, 70)]
+            keyboard = self.reply.await_args.kwargs['reply_markup'].inline_keyboard
+            select, cancel = (row[0] for row in keyboard)
+            self.assertEqual(select.text, 'John Smith')
+            self.assertIn('Cancel', cancel.text)
+            self.assertLessEqual(len(select.callback_data.encode()), 64)
+            self.assertNotIn(request.choices[0][0], select.callback_data)
+            self.assertNotIn('john@example.com', text)
+            self.assertEqual(request.preview_message_id, preview.message_id)
+
+            press = asyncio.create_task(self.dispatch_lookup_callback(select.callback_data, preview))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                self.assertIn('john@example.com', self.reply.await_args.args[0])
+                self.assertIn('No active client lookup', await self.dispatch(f'/select_client {request.token} 1'))
+                read.assert_called_once_with(*request.choices[0])
+            finally:
+                resume.set()
+                await asyncio.wait_for(press, 2)
+            read.assert_called_once_with(*request.choices[0])
+            edit.assert_awaited_once_with(chat_id=70, message_id=preview.message_id, reply_markup=None)
+            self.assertEqual('', await self.dispatch_lookup_callback(select.callback_data, preview))
+
+            await self.voice_lookup('John Smyth')
+            request = bot.pending_client_lookups[(7, 70)]
+            select = self.reply.await_args.kwargs['reply_markup'].inline_keyboard[0][0]
+            self.assertIn('john@example.com', await self.dispatch(f'/select_client {request.token} 1'))
+            self.assertEqual('', await self.dispatch_lookup_callback(select.callback_data, preview))
+            self.assertEqual(2, read.call_count)
+
+    async def test_delayed_lookup_ack_cannot_defer_disclosure_past_observed_revocation(self):
+        import bot
+
+        preview = self.lookup_preview_message()
+        entered = asyncio.Event()
+        resume = asyncio.Event()
+        replies = []
+
+        async def acknowledge(*args, **kwargs):
+            entered.set()
+            await resume.wait()
+
+        async def reply(text, **kwargs):
+            replies.append(text)
+            return preview
+
+        self.reply.side_effect = reply
+        with (patch.dict(os.environ, {'TELEGRAM_ALLOWED_USER_IDS': '8'}),
+              patch.object(CallbackQuery, 'answer', new=AsyncMock(side_effect=acknowledge)) as ack,
+              patch.object(ExtBot, 'edit_message_reply_markup', new_callable=AsyncMock) as edit,
+              patch.object(self.crm, 'read_selected_client', wraps=self.crm.read_selected_client) as read):
+            await self.voice_lookup('John Smyth', user=8)
+            request = bot.pending_client_lookups[(8, 70)]
+            data = f'lk1:{request.token}:s:1'
+            press = asyncio.create_task(self.dispatch_lookup_callback(data, preview, user=8))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                submitted = list(replies)
+                os.environ['TELEGRAM_ALLOWED_USER_IDS'] = ''
+                self.assertEqual('', await self.dispatch('/list_clients', user=8))
+                os.environ['TELEGRAM_ALLOWED_USER_IDS'] = '8'
+            finally:
+                resume.set()
+                await asyncio.wait_for(press, 2)
+            self.assertIn('john@example.com', submitted[-1])
+            self.assertEqual(replies, submitted)
+            read.assert_called_once_with(*request.choices[0])
+            ack.assert_awaited_once()
+            edit.assert_awaited_once()
+            self.assertIn('No active client lookup', await self.dispatch(f'/select_client {request.token} 1', user=8))
+
+    async def test_lookup_callbacks_validate_origin_action_and_supersession(self):
+        import bot
+
+        preview = self.lookup_preview_message()
+        self.reply.return_value = preview
+        with (patch.dict(os.environ, {'TELEGRAM_ALLOWED_USER_IDS': '8', 'TELEGRAM_ALLOWED_CHAT_IDS': '70,71'}),
+              patch.object(CallbackQuery, 'answer', new_callable=AsyncMock),
+              patch.object(ExtBot, 'edit_message_reply_markup', new_callable=AsyncMock),
+              patch.object(self.crm, 'read_selected_client') as read):
+            await self.voice_lookup('John Smyth')
+            old = bot.pending_client_lookups[(7, 70)]
+            self.reply.return_value = self.lookup_preview_message(501)
+            await self.voice_lookup('John Smyth')
+            current = bot.pending_client_lookups[(7, 70)]
+            new_preview = self.reply.return_value
+            valid = f'lk1:{current.token}:s:1'
+            for data, message, user in (
+                (valid, new_preview, 8),
+                (valid, new_preview, 96),
+                (valid, self.lookup_preview_message(501, chat=71), 7),
+                (valid, self.lookup_preview_message(501, chat_type=Chat.GROUP), 7),
+                (valid, preview, 7),
+                (valid, self.lookup_preview_message(501, author=User(1000, 'Other bot', True)), 7),
+                (f'lk1:{old.token}:s:1', preview, 7),
+                (f'lk1:{"Z" * 32}:s:1', new_preview, 7),
+                (f'lk1:{current.token}:delete', new_preview, 7),
+                (f'lk1:{current.token}:s:3', new_preview, 7),
+                (f'lk1:{current.token}:c:1', new_preview, 7),
+            ):
+                with self.subTest(message_id=message.message_id, user=user, action=data[-8:]):
+                    self.assertEqual('', await self.dispatch_lookup_callback(data, message, user=user))
+                    self.assertIs(bot.pending_client_lookups[(7, 70)], current)
+            self.assertEqual('', await self.dispatch_lookup_callback(valid, new_preview, inline_message_id='fake'))
+            self.assertIs(bot.pending_client_lookups[(7, 70)], current)
+            self.assertIn('lookup canceled', await self.dispatch_lookup_callback(f'lk1:{current.token}:c', new_preview))
+            self.assertIn('No active client lookup', await self.dispatch(f'/select_client {current.token} 1'))
+            read.assert_not_called()
+
+    async def test_lookup_callback_expiry_revocation_and_ui_failures(self):
+        import bot
+
+        preview = self.lookup_preview_message()
+        self.reply.return_value = preview
+        now = [100]
+        with (patch.dict(os.environ, {'TELEGRAM_ALLOWED_USER_IDS': '8'}),
+              patch('bot.monotonic', side_effect=lambda: now[0]),
+              patch.object(CallbackQuery, 'answer', new=AsyncMock(side_effect=NetworkError('synthetic'))) as ack,
+              patch.object(ExtBot, 'edit_message_reply_markup', new=AsyncMock(side_effect=NetworkError('synthetic'))) as edit,
+              patch.object(self.crm, 'read_selected_client', wraps=self.crm.read_selected_client) as read):
+            for scenario in ('expiry', 'revocation', 'successful selection'):
+                with self.subTest(scenario=scenario):
+                    await self.voice_lookup('John Smyth', user=8)
+                    request = bot.pending_client_lookups[(8, 70)]
+                    data = f'lk1:{request.token}:s:1'
+                    if scenario == 'expiry':
+                        now[0] += 300
+                    elif scenario == 'revocation':
+                        os.environ['TELEGRAM_ALLOWED_USER_IDS'] = ''
+                    result = await self.dispatch_lookup_callback(data, preview, user=8)
+                    self.assertEqual('john@example.com' in result, scenario == 'successful selection')
+                    self.assertNotIn((8, 70), bot.pending_client_lookups)
+                    os.environ['TELEGRAM_ALLOWED_USER_IDS'] = '8'
+                    self.assertIn('No active client lookup', await self.dispatch(f'/select_client {request.token} 1', user=8))
+            ack.assert_awaited()
+            edit.assert_awaited_once()
+            read.assert_called_once()
+
+    async def test_lookup_callback_reloads_selected_uuid_and_rejects_renamed_record(self):
+        import bot
+
+        manager, path = self.chinese_lookup_store('林小禾')
+        preview = self.lookup_preview_message()
+        self.reply.return_value = preview
+        with (patch('bot.crm', manager),
+              patch.object(CallbackQuery, 'answer', new_callable=AsyncMock),
+              patch.object(ExtBot, 'edit_message_reply_markup', new_callable=AsyncMock)):
+            await self.voice_lookup('林小河')
+            request = bot.pending_client_lookups[(7, 70)]
+            root = ElementTree.fromstring(path.read_bytes())
+            root.find('clients/client/name').text = '林小何'
+            path.write_bytes(ElementTree.tostring(root))
+            before = path.read_bytes()
+            reply = await self.dispatch_lookup_callback(f'lk1:{request.token}:s:1', preview)
+            self.assertIn('record is unavailable or changed', reply)
+            self.assertNotIn('@example.test', reply)
+            self.assertFalse(bot.pending_client_lookups)
+            self.assertEqual(path.read_bytes(), before)
 
     def chinese_lookup_store(self, *names):
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'lookup.xml'
@@ -418,7 +611,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
         entered = asyncio.Event()
         finish = asyncio.Event()
 
-        async def deliver(message):
+        async def deliver(message, **kwargs):
             if 'Select a client.' in message and not entered.is_set():
                 entered.set()
                 await finish.wait()
@@ -486,7 +679,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
         marker = object()
         key = (8, 70)
 
-        async def deliver(message):
+        async def deliver(message, **kwargs):
             if 'Select a client.' in message:
                 entered.set()
                 await finish.wait()

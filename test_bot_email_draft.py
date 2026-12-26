@@ -48,7 +48,7 @@ class FakeMessage:
         self.voice = voice
         self.replies = []
 
-    async def reply_text(self, text):
+    async def reply_text(self, text, **kwargs):
         self.replies.append(text)
 
 

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from telegram import Update
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, TypeHandler, filters
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram.ext import ApplicationBuilder, CallbackQueryHandler, CommandHandler, MessageHandler, ContextTypes, TypeHandler, filters
+from telegram.error import TelegramError
 
 import asyncio
 import os
@@ -35,6 +36,7 @@ from report_builder import build_property_town_report
 from pipeline import run_town_pipeline
 from client_manager import ClientManager
 from client_identity import ClientIdentityError
+from client_lookup_session import PendingClientLookup, claim_lookup
 from client_reference import parse_voice_lookup_name, resolve_client_reference, voice_lookup_name_span
 from chinese_name_matcher import MatchResult, contains_han, dependencies_ready, scan_names
 from client_importer import (
@@ -128,16 +130,10 @@ pending_deletions: dict[tuple[int, int], PendingDeletion] = {}
 DELETE_TTL_SECONDS = 300
 
 
-@dataclass(frozen=True, repr=False)
-class PendingClientLookup:
-    token: str
-    choices: tuple[tuple[str, str], ...]
-    expires_at: float
-    armed: bool = False
-
-
 pending_client_lookups: dict[tuple[int, int], PendingClientLookup] = {}
 CLIENT_LOOKUP_TTL_SECONDS = 300
+LOOKUP_CALLBACK_PREFIX = "lk1:"
+LOOKUP_CALLBACK_DATA = re.compile(r"lk1:([A-Za-z0-9_-]{32}):(c|s:([1-3]))", re.ASCII)
 
 pending_tours = set()
 natural_crm = NaturalCRM(profile=agent_profile)
@@ -712,9 +708,9 @@ async def get_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await update.message.reply_text(crm.format_client_report(client))
 
 
-def invalidate_client_lookups(update: Update, rejection: str | None) -> None:
+def invalidate_client_lookups(update: Update, rejection: str | None, *, callback=False) -> None:
     user = getattr(update, "effective_user", None)
-    if getattr(update, "message", None) is None or getattr(user, "is_bot", None) is not False:
+    if (not callback and getattr(update, "message", None) is None) or getattr(user, "is_bot", None) is not False:
         return
     user_id = getattr(user, "id", None)
     if type(user_id) is not int or user_id <= 0:
@@ -732,9 +728,9 @@ def invalidate_client_lookups(update: Update, rejection: str | None) -> None:
             del pending_client_lookups[key]
 
 
-def client_lookup_authorized(update: Update) -> bool:
+def client_lookup_authorized(update: Update, *, callback=False) -> bool:
     rejection = rejection_category(update, allow_daily_users=True)
-    invalidate_client_lookups(update, rejection)
+    invalidate_client_lookups(update, rejection, callback=callback)
     return rejection is None
 
 
@@ -839,11 +835,16 @@ async def show_voice_client_lookup(update: Update, name: str) -> None:
         return
     pending_client_lookups[key] = request
     names = "\n".join(f"{number}. {display}" for number, (_, display) in enumerate(request.choices, 1))
+    keyboard = [[InlineKeyboardButton(display, callback_data=f"{LOOKUP_CALLBACK_PREFIX}{request.token}:s:{number}")]
+                for number, (_, display) in enumerate(request.choices, 1)]
+    keyboard.append([InlineKeyboardButton("取消 / Cancel", callback_data=f"{LOOKUP_CALLBACK_PREFIX}{request.token}:c")])
+    preview = None
     delivered = False
     try:
-        await update.message.reply_text(
+        preview = await update.message.reply_text(
             f"请选择客户。 / Select a client.\n{names}\n\n"
-            f"/select_client {request.token} <choice>\n/cancel_client_lookup {request.token}"
+            f"/select_client {request.token} <choice>\n/cancel_client_lookup {request.token}",
+            reply_markup=InlineKeyboardMarkup(keyboard),
         )
         delivered = True
     except Exception:
@@ -853,60 +854,132 @@ async def show_voice_client_lookup(update: Update, name: str) -> None:
         still_authorized = client_lookup_authorized(update)
         if pending_client_lookups.get(key) is request:
             if delivered and still_authorized:
-                pending_client_lookups[key] = replace(request, armed=True)
+                message_id = preview.message_id if isinstance(preview, Message) else None
+                pending_client_lookups[key] = replace(request, armed=True, preview_message_id=message_id)
             else:
                 del pending_client_lookups[key]
 
 
-async def take_client_lookup(update: Update, *, selecting: bool) -> tuple[PendingClientLookup, int] | None:
-    if update.message is None:
-        return None
-    if not client_lookup_authorized(update) or getattr(update.effective_chat, "type", None) != "private":
-        return None
+async def complete_client_lookup(update: Update, message: Message, request: PendingClientLookup,
+                                 choice: int | None, *, callback=False):
+    if not client_lookup_authorized(update, callback=callback):
+        return
+    if choice is None:
+        await message.reply_text("已取消客户查询。 / Client lookup canceled.")
+        return
+    if request.expires_at <= monotonic():
+        await message.reply_text("客户查询已过期。 / Client lookup expired. Start a new lookup.")
+        return
+    try:
+        report = crm.read_selected_client(*request.choices[choice - 1])
+    except (ClientIdentityError, ParseError, OSError):
+        report = None
+    if not client_lookup_authorized(update, callback=callback):
+        return
+    if report is None:
+        await message.reply_text("客户记录已变化，请重新查询。 / The client record is unavailable or changed. Start a new lookup.")
+        return
+    report_text = crm.format_client_report(report)
+    if not client_lookup_authorized(update, callback=callback):
+        return
+    if request.expires_at <= monotonic():
+        await message.reply_text("客户查询已过期。 / Client lookup expired. Start a new lookup.")
+        return
+    await message.reply_text(report_text)
+
+
+async def apply_client_lookup_command(update: Update, context: ContextTypes.DEFAULT_TYPE, *, selecting: bool):
+    message = update.message
+    if message is None or not client_lookup_authorized(update) or update.effective_chat.type != "private":
+        return
     key = pending_key(update)
-    request = pending_client_lookups.get(key)
-    args = (update.message.text or "").split()[1:]
-    if (request is None or (selecting and not request.armed) or len(args) != (2 if selecting else 1)
-            or args[0] != request.token):
-        await update.message.reply_text("没有可用的客户查询。 / No active client lookup for that request.")
-        return None
-    choice = 0
+    args = (message.text or "").split()[1:]
+    token = args[0] if len(args) == (2 if selecting else 1) else ""
+    choice = None
     if selecting:
-        options = [str(number) for number in range(1, len(request.choices) + 1)]
-        if args[1] not in options:
-            await update.message.reply_text("请选择列表中的编号。 / Choose a number from the preview.")
-            return None
-        choice = options.index(args[1])
-    del pending_client_lookups[key]
-    return request, choice
+        choice = int(args[1]) if token and args[1] in {"1", "2", "3"} else 0
+    result, request = claim_lookup(pending_client_lookups, key, token, choice, now=monotonic())
+    if result == "invalid_choice":
+        await message.reply_text("请选择列表中的编号。 / Choose a number from the preview.")
+    elif request is None:
+        await message.reply_text("没有可用的客户查询。 / No active client lookup for that request.")
+    else:
+        try:
+            await complete_client_lookup(update, message, request, choice)
+        finally:
+            if request.preview_message_id is not None:
+                await clear_lookup_keyboard(context.bot, key[1], request.preview_message_id)
 
 
 async def select_client_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    selected = await take_client_lookup(update, selecting=True)
-    if selected is None or not client_lookup_authorized(update):
-        return
-    request, choice = selected
-    try:
-        report = crm.read_selected_client(*request.choices[choice])
-    except (ClientIdentityError, ParseError, OSError):
-        report = None
-    if not client_lookup_authorized(update):
-        return
-    if report is None:
-        await update.message.reply_text("客户记录已变化，请重新查询。 / The client record is unavailable or changed. Start a new lookup.")
-        return
-    message = crm.format_client_report(report)
-    if not client_lookup_authorized(update):
-        return
-    if request.expires_at <= monotonic():
-        await update.message.reply_text("客户查询已过期。 / Client lookup expired. Start a new lookup.")
-        return
-    await update.message.reply_text(message)
+    await apply_client_lookup_command(update, context, selecting=True)
 
 
 async def cancel_client_lookup_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if await take_client_lookup(update, selecting=False) is not None:
-        await update.message.reply_text("已取消客户查询。 / Client lookup canceled.")
+    await apply_client_lookup_command(update, context, selecting=False)
+
+
+def lookup_callback_action(update: Update):
+    """Verify the Telegram origin and bind the payload to a delivered preview."""
+    query = getattr(update, "callback_query", None)
+    if query is None or not isinstance(query.data, str) or query.inline_message_id is not None:
+        return None
+    action = LOOKUP_CALLBACK_DATA.fullmatch(query.data)
+    message = query.message
+    if (action is None or not isinstance(message, Message) or message.chat.type != "private"
+            or message.forward_origin is not None or message.sender_chat is not None
+            or message.from_user is None or not message.from_user.is_bot):
+        return None
+    try:
+        if message.from_user.id != query.get_bot().id:
+            return None
+    except RuntimeError:
+        return None
+    token, _, number = action.groups()
+    choice = int(number) if number is not None else None
+    key = pending_key(update)
+    request = pending_client_lookups.get(key)
+    if (request is None or not request.armed or request.token != token
+            or request.preview_message_id != message.message_id
+            or (choice is not None and choice > len(request.choices))):
+        return None
+    return key, token, choice
+
+
+def observe_lookup_callback_rejection(update: Update):
+    if lookup_callback_action(update) is not None:
+        client_lookup_authorized(update, callback=True)
+
+
+async def clear_lookup_keyboard(bot, chat_id: int, message_id: int):
+    try:
+        await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
+    except TelegramError:
+        log_event("request_failed")
+
+
+async def handle_client_lookup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query is None:
+        return
+    action = lookup_callback_action(update)
+    request = None
+    if action is not None and client_lookup_authorized(update, callback=True):
+        key, token, choice = action
+        _, request = claim_lookup(pending_client_lookups, key, token, choice, now=monotonic(),
+                                  preview_message_id=query.message.message_id)
+    try:
+        if request is not None:
+            # Keep the claim and final authorization check ahead of any UI await.
+            await complete_client_lookup(update, query.message, request, choice, callback=True)
+    finally:
+        try:
+            await query.answer(None if request is not None else "客户查询不可用。 / Client lookup unavailable.")
+        except TelegramError:
+            log_event("request_failed")
+        finally:
+            if request is not None:
+                await clear_lookup_keyboard(context.bot, key[1], request.preview_message_id)
 
 
 async def generate_birthday_email_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2296,6 +2369,10 @@ def main():
         ))
         app.add_handler(CommandHandler("daily_brief", crm_user_only(daily_brief_command, command_name="daily_brief")))
         app.add_handler(CommandHandler("get_client", crm_user_only(get_client_command, command_name="get_client")))
+        app.add_handler(CallbackQueryHandler(
+            crm_user_only(handle_client_lookup_callback, on_rejection=observe_lookup_callback_rejection),
+            pattern="^" + re.escape(LOOKUP_CALLBACK_PREFIX),
+        ))
         app.add_handler(CommandHandler(
             "select_client", crm_user_only(select_client_command, command_name="select_client"),
             filters=filters.UpdateType.MESSAGE,
