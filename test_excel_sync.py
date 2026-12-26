@@ -163,6 +163,61 @@ class ExcelSyncTest(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(sync.WorkbookError):
                 sync.read_workbook(edit(self.data, changes))
 
+    def test_numbers_unused_content_types_allow_metadata_only(self):
+        part = "[Content_Types].xml"
+        with ZipFile(BytesIO(self.data)) as archive:
+            manifest = archive.read(part)
+        declarations = (
+            b'<Default Extension="jpeg" ContentType="image/jpg"/>'
+            b'<Default Extension="png" ContentType="image/png"/>'
+            b'<Default Extension="bmp" ContentType="image/bmp"/>'
+            b'<Default Extension="gif" ContentType="image/gif"/>'
+            b'<Default Extension="tif" ContentType="image/tif"/>'
+            b'<Default Extension="pdf" ContentType="application/pdf"/>'
+            b'<Default Extension="mov" ContentType="application/movie"/>'
+            b'<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>'
+            b'<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>'
+        )
+        numbers = manifest.replace(b"</Types>", declarations + b"</Types>")
+        self.assertEqual(sync.read_workbook(archive_edit(self.data, {part: numbers})), sync.read_workbook(self.data))
+        unsafe = (
+            {part: numbers, "xl/media/image1.png": b"synthetic"},
+            {part: numbers, "xl/embeddings/embedded.xlsx": b"synthetic"},
+            {part: numbers, "xl/externalLinks/externalLink1.xml": b"<synthetic/>"},
+            {part: numbers, "xl/vbaProject.bin": b"synthetic"},
+            {part: numbers.replace(b'image/jpg', b'image/jpeg')},
+            {part: numbers.replace(b'Extension="jpeg"', b'Extension="xml"')},
+            {part: numbers.replace(b'ContentType="application/pdf"', b'ContentType="application/unknown"')},
+            {part: numbers.replace(b'spreadsheetml.styles+xml', b'spreadsheetml.unknown+xml')},
+        )
+        for index, changes in enumerate(unsafe):
+            with self.subTest(index=index), self.assertRaises(sync.WorkbookError):
+                sync.read_workbook(archive_edit(self.data, changes))
+
+    def test_numbers_sync_padding_is_bounded_and_formatting_only(self):
+        part = "xl/worksheets/sheet1.xml"
+        with ZipFile(BytesIO(self.data)) as archive:
+            sheet = archive.read(part)
+        padded = sheet.replace(b'ref="A1:B1"', b'ref="A1:E10"').replace(
+            b'<sheetData>', b'<cols><col min="1" max="5"/><col min="6" max="16384"/></cols><sheetData>',
+        ).replace(
+            b'</row>', b'<c r="C1" s="0"/><c r="E1" s="0"/></row>',
+        ).replace(b'</sheetData>', b'<row r="10"><c r="E10" s="0"/></row></sheetData>')
+        self.assertEqual(sync.read_workbook(archive_edit(self.data, {part: padded})), sync.read_workbook(self.data))
+        for bad in (
+            padded.replace(b'<c r="C1" s="0"/>', b'<c r="C1"><v>0</v></c>'),
+            padded.replace(b'<c r="E10" s="0"/>', b'<c r="E10" t="inlineStr"><is><t> </t></is></c>'),
+            padded.replace(b'<c r="E10" s="0"/>', b'<c r="E10"><f>1+1</f></c>'),
+            padded.replace(b'<c r="E10" s="0"/>', b'<c r="E10" t="s"/>'),
+            padded.replace(b'r="E1"', b'r="F1"'),
+            padded.replace(b'r="E10"', b'r="E9"'),
+            padded.replace(b'r="10"', b'r="11"').replace(b'r="E10"', b'r="E11"'),
+            padded.replace(b'ref="A1:E10"', b'ref="A1:E11"'),
+            padded.replace(b'max="16384"', b'max="16385"'),
+        ):
+            with self.assertRaises(sync.WorkbookError):
+                sync.read_workbook(archive_edit(self.data, {part: bad}))
+
     def test_row_reordering_is_safe_and_uuid_swap_with_fixed_handles_is_rejected(self):
         other = record(name="Synthetic Other")
         data, baseline = sync.export_workbook((self.original, other))

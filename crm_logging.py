@@ -8,6 +8,7 @@ from app_config import ConfigurationError
 COMMANDS = frozenset({
     'diagnose_voice_draft', 'start', 'help', 'tour', 'cancel_tour', 'add_client', 'list_clients',
     'client_import_template', 'import_clients', 'confirm_import_clients',
+    'export_clients', 'sync_clients', 'cancel_excel_sync',
     'cancel_import_clients', 'daily_brief', 'get_client', 'select_client', 'cancel_client_lookup', 'delete_client',
     'confirm_delete_client', 'cancel_delete_client', 'confirm_client_action',
     'cancel_client_action', 'generate_birthday_email', 'send_last_email',

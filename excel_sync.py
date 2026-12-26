@@ -50,6 +50,25 @@ _CONTENT_NS = "{http://schemas.openxmlformats.org/package/2006/content-types}"
 _WORKBOOK_CONTENT = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
 _WORKSHEET_CONTENT = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
 _STRINGS_CONTENT = "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"
+_SYNC_MAX_ROWS = 10
+_SYNC_MAX_COLUMNS = 5
+_DEFAULT_CONTENT_TYPES = {
+    "xml": "application/xml",
+    "rels": "application/vnd.openxmlformats-package.relationships+xml",
+}
+# Numbers declares these extensions even when the workbook contains no such parts.
+# The archive and relationship allowlists still reject all corresponding payloads.
+_NUMBERS_UNUSED_CONTENT_TYPES = {
+    "jpeg": "image/jpg",
+    "png": "image/png",
+    "bmp": "image/bmp",
+    "gif": "image/gif",
+    "tif": "image/tif",
+    "pdf": "application/pdf",
+    "mov": "application/movie",
+    "vml": "application/vnd.openxmlformats-officedocument.vmlDrawing",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
 
 
 class WorkbookError(ValueError):
@@ -119,6 +138,8 @@ class MergePlan:
     new_clients: tuple[tuple[str, ...], ...] = ()  # FIELDS order, no assigned UUID
     conflicts: tuple[Conflict, ...] = ()
     errors: tuple[str, ...] = ()
+    preview_updates: tuple[Update, ...] = ()
+    preview_new_clients: tuple[tuple[str, ...], ...] = ()
 
     @property
     def ready(self) -> bool:
@@ -147,6 +168,7 @@ def export_workbook(rows) -> tuple[bytes, ExportBaseline]:
     metadata.title = "Sync"
     metadata.append((VERSION, baseline.export_id))
     sheet = workbook.create_sheet("Clients")
+    workbook.active = sheet
     sheet.append(HEADERS)
     sheet.freeze_panes = "D2"
     try:
@@ -170,11 +192,27 @@ def export_workbook(rows) -> tuple[bytes, ExportBaseline]:
     return data, baseline
 
 
-def _check_sheet(root, *, max_row, max_columns):
+def _check_sheet(root, *, max_row, max_columns, metadata=False):
     containers = root.findall(f"{_SHEET_NS}sheetData")
     if root.tag != f"{_SHEET_NS}worksheet" or len(containers) != 1:
         raise WorkbookError("Invalid worksheet structure.")
     container, = containers
+    if metadata:
+        dimensions = root.findall(f"{_SHEET_NS}dimension")
+        if len(dimensions) > 1:
+            raise WorkbookError("Invalid Sync worksheet dimensions.")
+        if dimensions:
+            bounds = dimensions[0].get("ref", "").split(":")
+            if (len(bounds) > 2 or any(not re.fullmatch(r"[A-E](?:10|[1-9])", ref) for ref in bounds)
+                    or bounds[0][0] > bounds[-1][0] or int(bounds[0][1:]) > int(bounds[-1][1:])):
+                raise WorkbookError("Invalid Sync worksheet dimensions.")
+        for column in root.findall(f"{_SHEET_NS}cols/{_SHEET_NS}col"):
+            first, last = column.get("min", ""), column.get("max", "")
+            in_padding = re.fullmatch(r"[1-5]", first) and re.fullmatch(r"[1-5]", last) and first <= last
+            # Numbers also emits one formatting range for the rest of the grid.
+            # This metadata does not change the five-column cell bound below.
+            if not in_padding and (first, last) != ("6", "16384"):
+                raise WorkbookError("Invalid Sync worksheet column formatting bounds.")
     rows = set(container)
     cells = set()
     previous_row = 0
@@ -184,6 +222,11 @@ def _check_sheet(root, *, max_row, max_columns):
                 or not previous_row < int(position) <= max_row):
             raise WorkbookError("Invalid worksheet row bounds.")
         previous_row = int(position)
+        spans = row.get("spans")
+        if metadata and spans is not None and not (
+            re.fullmatch(r"[1-5]:[1-5]", spans) and spans[0] <= spans[-1]
+        ):
+            raise WorkbookError("Invalid Sync worksheet row formatting bounds.")
         previous_column = -1
         for cell in row:
             reference = _CELL_REF.fullmatch(cell.get("r", ""))
@@ -193,6 +236,10 @@ def _check_sheet(root, *, max_row, max_columns):
             column = ord(reference[1]) - ord("A")
             if not previous_column < column < max_columns:
                 raise WorkbookError("Invalid worksheet column bounds.")
+            if metadata and (position != "1" or column >= 2):
+                if (len(cell) or (cell.text or "").strip() or cell.get("t") not in (None, "n")
+                        or set(cell.attrib) - {"r", "s", "t"}):
+                    raise WorkbookError("Sync worksheet padding must be formatting only.")
             previous_column = column
             cells.add(cell)
     for element in root.iter():
@@ -241,25 +288,37 @@ def _check_package(parts):
     }, directory="xl/")
     manifest = parts["[Content_Types].xml"]
     overrides = {}
+    seen_defaults = set()
     if manifest.tag != f"{_CONTENT_NS}Types":
         raise WorkbookError("Invalid workbook content types.")
     for entry in manifest:
         content = entry.get("ContentType", "")
         if entry.tag == f"{_CONTENT_NS}Default":
-            if content not in ("application/xml", "application/vnd.openxmlformats-package.relationships+xml"):
+            extension = entry.get("Extension")
+            allowed_default = _DEFAULT_CONTENT_TYPES.get(extension) or _NUMBERS_UNUSED_CONTENT_TYPES.get(extension)
+            if (allowed_default is None or content != allowed_default or extension in seen_defaults
+                    or len(entry) or (extension in _NUMBERS_UNUSED_CONTENT_TYPES
+                                      and any(path.endswith(f".{extension}") for path in parts))):
                 raise WorkbookError("Invalid workbook content types.")
+            seen_defaults.add(extension)
             continue
         part = entry.get("PartName", "")
         if (entry.tag != f"{_CONTENT_NS}Override" or not part.startswith("/")
-                or part[1:] not in parts or part[1:] in overrides):
+                or part[1:] not in parts or part[1:] in overrides or len(entry)):
             raise WorkbookError("Invalid workbook content types.")
         overrides[part[1:]] = content
     required = {"xl/workbook.xml": _WORKBOOK_CONTENT, **dict.fromkeys(sheet_paths, _WORKSHEET_CONTENT)}
     if "xl/sharedStrings.xml" in parts:
         required["xl/sharedStrings.xml"] = _STRINGS_CONTENT
-    if ({path: content for path, content in overrides.items() if content in required.values()} != required
-            or any(content.endswith(".main+xml") and path != "xl/workbook.xml"
-                   for path, content in overrides.items())):
+    allowed_overrides = {
+        **required,
+        "xl/styles.xml": "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml",
+        "xl/theme/theme1.xml": "application/vnd.openxmlformats-officedocument.theme+xml",
+        "docProps/core.xml": "application/vnd.openxmlformats-package.core-properties+xml",
+        "docProps/app.xml": "application/vnd.openxmlformats-officedocument.extended-properties+xml",
+    }
+    if (any(overrides.get(path) != content for path, content in required.items())
+            or any(allowed_overrides.get(path) != content for path, content in overrides.items())):
         raise WorkbookError("Invalid workbook part declarations.")
 
     workbook = parts["xl/workbook.xml"]
@@ -273,7 +332,7 @@ def _check_package(parts):
     targets = [workbook_links.get(sheet.get(f"{{{_DOC_REL}}}id")) for sheet in sheets]
     if set(targets) != sheet_paths:
         raise WorkbookError("Invalid worksheet targets.")
-    _check_sheet(parts[targets[0]], max_row=1, max_columns=2)
+    _check_sheet(parts[targets[0]], max_row=_SYNC_MAX_ROWS, max_columns=_SYNC_MAX_COLUMNS, metadata=True)
     _check_sheet(parts[targets[1]], max_row=MAX_ROWS + 1, max_columns=len(HEADERS))
 
 
@@ -338,9 +397,13 @@ def read_workbook(data: bytes) -> UploadedWorkbook:
             sheet.reset_dimensions()
         metadata_rows = iter(workbook["Sync"].values)
         metadata = next(metadata_rows, ())
-        if (len(metadata) != 2 or metadata[0] != VERSION or next(metadata_rows, None) is not None
+        if (not 2 <= len(metadata) <= _SYNC_MAX_COLUMNS or metadata[0] != VERSION
+                or any(value is not None for value in metadata[2:])
                 or not _TOKEN.fullmatch(_text_cell(metadata[1]))):
             raise WorkbookError("Invalid workbook version or export ID.")
+        for number, row in enumerate(metadata_rows, 2):
+            if number > _SYNC_MAX_ROWS or len(row) > _SYNC_MAX_COLUMNS or any(value is not None for value in row):
+                raise WorkbookError("Invalid Sync worksheet padding.")
         rows = workbook["Clients"].values
         if next(rows, None) != HEADERS:
             raise WorkbookError("Invalid workbook columns.")
@@ -447,7 +510,8 @@ def validate_merge_plan(plan: MergePlan) -> None:
     if (type(plan) is not MergePlan or type(plan.export_id) is not str
             or not _TOKEN.fullmatch(plan.export_id)
             or any(type(items) is not tuple for items in (plan.updates, plan.new_clients, plan.errors, plan.conflicts))
-            or not plan.ready or len(plan.updates) + len(plan.new_clients) > MAX_ROWS):
+            or not plan.ready or plan.preview_updates or plan.preview_new_clients
+            or len(plan.updates) + len(plan.new_clients) > MAX_ROWS):
         raise WorkbookError("Invalid or blocked Excel merge plan.")
     seen = set()
     for update in plan.updates:
@@ -555,5 +619,6 @@ def plan_merge(upload: UploadedWorkbook, baseline: ExportBaseline, current_rows,
         errors.append("Conflict resolution is stale or does not match this workbook.")
     errors.extend(_check_duplicates(current, updates, new_clients))
     if conflicts or errors:
-        return MergePlan(baseline.export_id, conflicts=tuple(conflicts), errors=tuple(errors))
+        return MergePlan(baseline.export_id, conflicts=tuple(conflicts), errors=tuple(errors),
+                         preview_updates=tuple(updates), preview_new_clients=tuple(new_clients))
     return MergePlan(baseline.export_id, tuple(updates), tuple(new_clients))

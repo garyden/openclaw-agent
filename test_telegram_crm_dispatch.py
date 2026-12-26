@@ -1,5 +1,6 @@
 """Exercise real PTB filters/Application.process_update offline, with temporary CRM."""
 import asyncio
+from io import BytesIO
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import date, datetime, timezone
@@ -11,6 +12,8 @@ from types import SimpleNamespace
 import tempfile
 import json
 import unittest
+import httpx
+from openpyxl import load_workbook
 from xml.etree import ElementTree
 from unittest.mock import AsyncMock, patch
 
@@ -181,6 +184,300 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
               patch('bot.transcribe_voice_file', return_value=f'Get client {name}'),
               patch('bot.extract_voice_intent_with_openai', return_value={'intent': 'get_client'})):
             return await self.dispatch(None, voice=True, **kwargs)
+
+    def edit_sync_export(self, data, changes):
+        workbook = load_workbook(BytesIO(data))
+        try:
+            self.assertEqual('Clients', workbook.active.title)
+            for cell, value in changes.items():
+                workbook['Clients'][cell] = value
+            result = BytesIO()
+            workbook.save(result)
+            return result.getvalue()
+        finally:
+            workbook.close()
+
+    def sync_document(self, size=None):
+        return Document('synthetic-file', 'synthetic-unique', file_name='edited.xlsx', file_size=size)
+
+    async def test_excel_round_trip_delivers_complete_preview_without_writing(self):
+        import bot
+        from excel_sync import FIELDS
+
+        path = self.path.with_name('telegram-sync.xml')
+        manager = ClientManager(path)
+        manager.add_client('Synthetic Client', email='old@example.test', notes='Old note')
+        with (patch('bot.crm', manager), patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.object(Message, 'reply_document', new_callable=AsyncMock) as deliver,
+              patch.object(ExtBot, 'get_file', new_callable=AsyncMock),
+              patch.object(manager, 'apply_excel_merge_plan') as apply):
+            await self.dispatch('/export_clients')
+            exported = deliver.await_args.kwargs
+            self.assertIn('NEW', exported['caption'])
+            self.assertIn('clear_fields', exported['caption'])
+            changes = {'E2': 'excel@example.test', 'L2': 'New note'}
+            for number in range(3, 30):
+                changes[f'A{number}'] = 'NEW'
+                changes[f'D{number}'] = f'Synthetic Addition {number}'
+                changes[f'L{number}'] = 'x' * 250
+            uploaded = self.edit_sync_export(exported['document'].getvalue(), changes)
+            manager.update_client('Synthetic Client', email='crm@example.test')
+            before = path.read_bytes()
+
+            async def download(bot_instance, telegram_file, local_path, *, max_bytes):
+                self.assertEqual(bot.excel_sync_ui.MAX_BYTES, max_bytes)
+                local_path.write_bytes(uploaded)
+
+            self.assertIn('Upload your edited', await self.dispatch('/sync_clients'))
+            with patch.object(bot.excel_sync_ui, 'download_telegram_file', new=download):
+                await self.dispatch(None, document=self.sync_document(len(uploaded)))
+            preview = deliver.await_args.kwargs['document'].getvalue().decode()
+            self.assertIn('Additions: 27 | Updates: 1 | Conflicts: 1', preview)
+            self.assertIn('Synthetic Addition 29', preview)
+            self.assertIn('"Old note" -> "New note"', preview)
+            for value in ('old@example.test', 'crm@example.test', 'excel@example.test'):
+                self.assertIn(value, preview)
+            self.assertGreater(len(preview), 4096)
+            self.assertTrue(all(f'  {field}:' in preview for field in FIELDS))
+            self.assertIn('Excel sync canceled', await self.dispatch('/cancel_excel_sync'))
+            self.assertFalse(bot.excel_sync_ui.exports)
+            self.assertEqual(before, path.read_bytes())
+            apply.assert_not_called()
+
+    async def test_excel_sync_authorization_and_export_delivery_gate(self):
+        import bot
+
+        with (patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.dict(os.environ, {'TELEGRAM_ALLOWED_USER_IDS': '8'}),
+              patch.object(Message, 'reply_document', new_callable=AsyncMock) as deliver,
+              patch.object(self.crm, 'read_excel_sync_snapshot', wraps=self.crm.read_excel_sync_snapshot) as snapshot):
+            for kwargs in ({'user': 8}, {'user': 99}, {'chat': 71},
+                           {'chat_type': Chat.GROUP}, {'edited': True}):
+                self.assertEqual('', await self.dispatch('/export_clients', **kwargs))
+            with patch.dict(os.environ, {'APP_ENV': 'production'}):
+                self.assertEqual('', await self.dispatch('/export_clients'))
+                self.assertEqual('', await self.dispatch('/sync_clients'))
+            snapshot.assert_not_called()
+            deliver.assert_not_awaited()
+            deliver.side_effect = NetworkError('Synthetic export failure')
+            self.assertIn('could not be delivered', await self.dispatch('/export_clients'))
+            self.assertFalse(bot.excel_sync_ui.exports)
+            self.assertIn('active Excel workbook first', await self.dispatch('/sync_clients'))
+            deliver.side_effect = None
+            await self.dispatch('/export_clients')
+            self.assertIn('Upload your edited', await self.dispatch('/sync_clients'))
+            with patch.object(ExtBot, 'get_file', new_callable=AsyncMock) as get_file:
+                self.assertEqual('', await self.dispatch(None, user=8, document=self.sync_document()))
+                get_file.assert_not_awaited()
+
+    async def test_excel_upload_rejects_stale_export_environment_and_expiry(self):
+        import bot
+
+        now = [100]
+        with (patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.object(bot.excel_sync_ui, 'monotonic', side_effect=lambda: now[0]),
+              patch.object(Message, 'reply_document', new_callable=AsyncMock) as deliver,
+              patch.object(ExtBot, 'get_file', new_callable=AsyncMock) as get_file):
+            await self.dispatch('/export_clients')
+            old = deliver.await_args.kwargs['document'].getvalue()
+            await self.dispatch('/export_clients')
+            await self.dispatch('/sync_clients')
+
+            async def download(bot_instance, telegram_file, path, **kwargs):
+                path.write_bytes(old)
+
+            with (patch.object(bot.excel_sync_ui, 'download_telegram_file', new=download),
+                  patch.object(self.crm, 'read_excel_sync_snapshot') as snapshot):
+                self.assertIn('Could not preview', await self.dispatch(None, document=self.sync_document()))
+                snapshot.assert_not_called()
+            get_file.reset_mock()
+            with patch.dict(os.environ, {'APP_ENV': 'development'}):
+                await self.dispatch(None, document=self.sync_document())
+            self.assertFalse(bot.excel_sync_ui.exports)
+            get_file.assert_not_awaited()
+
+            await self.dispatch('/export_clients')
+            await self.dispatch('/sync_clients')
+            now[0] += bot.excel_sync_ui.EXPORT_TTL_SECONDS
+            self.assertIn('expired', await self.dispatch(None, document=self.sync_document()))
+            get_file.assert_not_awaited()
+            self.assertFalse(bot.excel_sync_ui.exports)
+
+    async def test_excel_export_supersession_and_cross_owner_workbooks(self):
+        import bot
+
+        entered, resume = asyncio.Event(), asyncio.Event()
+        sent = []
+
+        async def deliver(**kwargs):
+            sent.append(kwargs['document'].getvalue())
+            if len(sent) == 1:
+                entered.set()
+                await resume.wait()
+
+        with (patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.dict(os.environ, {'TELEGRAM_OWNER_IDS': '7,10', 'TELEGRAM_ALLOWED_CHAT_IDS': '70,100'}),
+              patch.object(Message, 'reply_document', new=AsyncMock(side_effect=deliver)),
+              patch.object(ExtBot, 'get_file', new_callable=AsyncMock)):
+            export = asyncio.create_task(self.dispatch('/export_clients'))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                self.assertIsNone(bot.excel_sync_ui.exports[(7, 70)].baseline)
+                self.assertIn('active Excel workbook first', await self.dispatch('/sync_clients'))
+                await self.dispatch('/export_clients')
+                replacement = bot.excel_sync_ui.exports[(7, 70)]
+            finally:
+                resume.set()
+                await asyncio.wait_for(export, 2)
+            self.assertIs(bot.excel_sync_ui.exports[(7, 70)], replacement)
+            self.assertIsNotNone(replacement.baseline)
+            await self.dispatch('/export_clients', user=10, chat=100)
+            await self.dispatch('/sync_clients', user=10, chat=100)
+
+            async def download(bot_instance, telegram_file, path, **kwargs):
+                path.write_bytes(sent[1])
+
+            with (patch.object(bot.excel_sync_ui, 'download_telegram_file', new=download),
+                  patch.object(self.crm, 'read_excel_sync_snapshot') as snapshot):
+                self.assertIn('Could not preview', await self.dispatch(
+                    None, user=10, chat=100, document=self.sync_document()))
+                snapshot.assert_not_called()
+            self.assertEqual(len(sent), 3)
+
+    async def test_excel_download_caps_actual_bytes_and_preserves_legacy_route(self):
+        import bot
+
+        class OversizedStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'x' * 65536
+                yield b'y'
+
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=OversizedStream()))
+        client = httpx.AsyncClient(transport=transport)
+        remote = SimpleNamespace(file_size=None, file_path=self.app.bot.base_file_url + '/documents/synthetic')
+        with (patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.object(Message, 'reply_document', new_callable=AsyncMock),
+              patch.object(ExtBot, 'get_file', new=AsyncMock(return_value=remote)) as get_file,
+              patch('httpx.AsyncClient', return_value=client),
+              patch.object(bot.excel_sync_ui, 'MAX_BYTES', 65536),
+              patch.object(bot.excel_sync_ui, 'read_workbook') as parse,
+              patch('bot.handle_client_import_document', new_callable=AsyncMock) as legacy):
+            await self.dispatch(None, document=self.sync_document())
+            legacy.assert_awaited_once()
+            await self.dispatch('/export_clients')
+            await self.dispatch('/sync_clients')
+            self.assertIn('Could not preview', await self.dispatch(None, document=self.sync_document(65537)))
+            get_file.assert_not_awaited()
+            self.assertIn('Could not preview', await self.dispatch(None, document=self.sync_document()))
+            self.assertTrue(client.is_closed)
+            get_file.assert_awaited_once()
+            parse.assert_not_called()
+            legacy.assert_awaited_once()
+
+    async def test_rejected_updates_retire_only_affected_excel_sessions(self):
+        import bot
+
+        with (patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.dict(os.environ, {'TELEGRAM_OWNER_IDS': '7,10', 'TELEGRAM_ALLOWED_CHAT_IDS': '70,71,100'}),
+              patch.object(Message, 'reply_document', new_callable=AsyncMock),
+              patch.object(ExtBot, 'get_file', new_callable=AsyncMock) as get_file):
+            await self.dispatch('/export_clients', user=10, chat=100)
+            unrelated = bot.excel_sync_ui.exports[(10, 100)]
+            for revoked, request in (
+                ({'TELEGRAM_OWNER_IDS': '10'}, {'text': '/sync_clients'}),
+                ({'TELEGRAM_OWNER_IDS': '10'}, {'text': None, 'document': self.sync_document()}),
+                ({'TELEGRAM_ALLOWED_CHAT_IDS': '71,100'}, {'text': None, 'document': self.sync_document()}),
+            ):
+                with self.subTest(revoked=revoked, command=request['text']):
+                    await self.dispatch('/export_clients')
+                    await self.dispatch('/sync_clients')
+                    with patch.dict(os.environ, revoked):
+                        self.assertEqual('', await self.dispatch(**request))
+                    self.assertNotIn((7, 70), bot.excel_sync_ui.exports)
+                    self.assertIs(unrelated, bot.excel_sync_ui.exports[(10, 100)])
+                    self.assertIn('active Excel workbook first', await self.dispatch('/sync_clients'))
+            get_file.assert_not_awaited()
+
+    async def test_overlapping_uploads_request_explicit_routing_without_consuming_state(self):
+        import bot
+
+        unrelated = {'status': 'ready_for_confirmation', 'preview': {'ready': []}}
+        with (patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.dict(bot.pending_client_imports, {(10, 100): unrelated}, clear=True),
+              patch.object(Message, 'reply_document', new_callable=AsyncMock),
+              patch.object(ExtBot, 'get_file', new_callable=AsyncMock) as get_file,
+              patch.object(bot.excel_sync_ui, 'handle_document', new_callable=AsyncMock) as sync,
+              patch('bot.handle_client_import_document', new_callable=AsyncMock) as legacy):
+            await self.dispatch('/export_clients')
+            await self.dispatch('/sync_clients')
+            await self.dispatch('/import_clients')
+            session = bot.excel_sync_ui.exports[(7, 70)]
+            ticket = session.upload
+            waiting = bot.pending_client_imports[(7, 70)]
+            guidance = await self.dispatch(None, document=self.sync_document())
+            self.assertIn('/cancel_excel_sync', guidance)
+            self.assertIn('/cancel_import_clients', guidance)
+            self.assertIs(ticket, session.upload)
+            self.assertIs(waiting, bot.pending_client_imports[(7, 70)])
+            self.assertIs(unrelated, bot.pending_client_imports[(10, 100)])
+            sync.assert_not_awaited()
+            legacy.assert_not_awaited()
+            get_file.assert_not_awaited()
+
+            await self.dispatch('/cancel_import_clients')
+            await self.dispatch(None, document=self.sync_document())
+            sync.assert_awaited_once()
+            legacy.assert_not_awaited()
+
+            await self.dispatch('/import_clients')
+            await self.dispatch('/cancel_excel_sync')
+            sync.return_value = False
+            await self.dispatch(None, document=self.sync_document())
+            legacy.assert_awaited_once()
+            self.assertIs(unrelated, bot.pending_client_imports[(10, 100)])
+
+    async def test_excel_upload_revocation_and_supersession_during_download(self):
+        import bot
+
+        with (patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.dict(os.environ, {'TELEGRAM_OWNER_IDS': '7,10'}),
+              patch.object(Message, 'reply_document', new_callable=AsyncMock) as deliver,
+              patch.object(ExtBot, 'get_file', new_callable=AsyncMock)):
+            for scenario in ('revoked', 'superseded', 'canceled'):
+                with self.subTest(scenario=scenario):
+                    await self.dispatch('/export_clients')
+                    data = deliver.await_args.kwargs['document'].getvalue()
+                    first = bot.excel_sync_ui.exports[(7, 70)]
+                    await self.dispatch('/sync_clients')
+                    entered, resume = asyncio.Event(), asyncio.Event()
+                    paths = []
+
+                    async def download(bot_instance, telegram_file, path, **kwargs):
+                        paths.append(path)
+                        entered.set()
+                        await resume.wait()
+                        path.write_bytes(data)
+
+                    with (patch.object(bot.excel_sync_ui, 'download_telegram_file', new=download),
+                          patch.object(bot.excel_sync_ui, 'read_workbook') as parse):
+                        task = asyncio.create_task(self.dispatch(None, document=self.sync_document()))
+                        try:
+                            await asyncio.wait_for(entered.wait(), 2)
+                            if scenario == 'revoked':
+                                os.environ['TELEGRAM_OWNER_IDS'] = '10'
+                            elif scenario == 'superseded':
+                                await self.dispatch('/export_clients')
+                            else:
+                                await self.dispatch('/cancel_excel_sync')
+                            sent = deliver.await_count
+                        finally:
+                            resume.set()
+                            await asyncio.wait_for(task, 2)
+                        parse.assert_not_called()
+                    self.assertEqual(sent, deliver.await_count)
+                    self.assertFalse(paths[0].parent.exists())
+                    self.assertIsNot(first, bot.excel_sync_ui.exports.get((7, 70)))
+                    os.environ['TELEGRAM_OWNER_IDS'] = '7,10'
 
     def lookup_preview_message(self, message_id=500, chat=70, chat_type=Chat.PRIVATE, author=None):
         message = Message(message_id, datetime(2026, 11, 14, tzinfo=timezone.utc),

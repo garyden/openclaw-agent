@@ -46,6 +46,10 @@ class VoiceAudioRejected(ValueError):
     """Audio metadata or content exceeded the supported bounds."""
 
 
+class TelegramFileRejected(ValueError):
+    """A Telegram file had an invalid destination, encoding, or size."""
+
+
 class TranscriptionNotAuthorized(Exception):
     """The caller lost permission to submit audio."""
 
@@ -66,32 +70,43 @@ def check_voice_metadata(voice) -> None:
 
 async def download_voice_file(bot, telegram_file, path: Path) -> None:
     """Stream a Telegram-hosted file into a private temporary file with a hard cap."""
-    check_audio_size(telegram_file.file_size)
+    try:
+        await download_telegram_file(bot, telegram_file, path, max_bytes=MAX_AUDIO_BYTES)
+    except TelegramFileRejected:
+        raise VoiceAudioRejected() from None
+
+
+async def download_telegram_file(bot, telegram_file, path: Path, *, max_bytes: int) -> None:
+    def check_size(size):
+        if size is not None and (type(size) is not int or not 0 < size <= max_bytes):
+            raise TelegramFileRejected()
+
+    check_size(telegram_file.file_size)
     if not telegram_file.file_path:
-        raise VoiceAudioRejected()
+        raise TelegramFileRejected()
     url = httpx.URL(telegram_file.file_path)
     base = httpx.URL(bot.base_file_url)
     if (url.scheme != 'https' or url.host != base.host or url.port != base.port
             or url.userinfo or url.query or url.fragment or not url.path.startswith(base.path.rstrip('/') + '/')):
-        raise VoiceAudioRejected()
+        raise TelegramFileRejected()
 
     written = 0
     async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
         async with client.stream('GET', url, headers={'Accept-Encoding': 'identity'}) as response:
             response.raise_for_status()
             if response.headers.get('content-encoding', 'identity').lower() != 'identity':
-                raise VoiceAudioRejected()
+                raise TelegramFileRejected()
             length = response.headers.get('content-length')
             if length is not None:
                 if not length.isascii() or not length.isdecimal() or len(length) > 8:
-                    raise VoiceAudioRejected()
-                check_audio_size(int(length))
+                    raise TelegramFileRejected()
+                check_size(int(length))
             with path.open('wb') as output:
                 async for chunk in response.aiter_raw(chunk_size=64 * 1024):
                     written += len(chunk)
-                    check_audio_size(written)
+                    check_size(written)
                     output.write(chunk)
-    check_audio_size(written)
+    check_size(written)
 
 
 def validate_transcript(response, *, allow_tour_number: bool = False) -> Outcome:

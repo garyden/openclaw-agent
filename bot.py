@@ -9,6 +9,7 @@ import os
 import re
 import json
 import tempfile
+import excel_sync_telegram as excel_sync_ui
 from pathlib import Path
 from crm_logging import (
     configure_logging, log_event, log_telegram_error, log_draft_diagnostic,
@@ -410,6 +411,31 @@ async def client_import_template_command(update: Update, context: ContextTypes.D
         )
 
 
+async def export_clients_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await excel_sync_ui.export_clients(update, crm)
+
+
+async def sync_clients_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await excel_sync_ui.start_upload(update)
+
+
+async def cancel_excel_sync_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await excel_sync_ui.cancel(update)
+
+
+async def handle_client_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if (update.message is not None and excel_sync_ui.has_upload_session(update)
+            and pending_client_imports.get(pending_key(update), {}).get("status") == "awaiting_upload"):
+        await update.message.reply_text(
+            "Both Excel sync and legacy import are waiting for a workbook. "
+            "Use /cancel_excel_sync to keep legacy import, or /cancel_import_clients to keep Excel sync. "
+            "Then upload the workbook again."
+        )
+        return
+    if not await excel_sync_ui.handle_document(update, context, crm):
+        await handle_client_import_document(update, context)
+
+
 async def import_clients_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message is None:
         return
@@ -737,8 +763,13 @@ def client_lookup_authorized(update: Update, *, callback=False) -> bool:
     return rejection is None
 
 
-async def observe_client_lookup_access(update: Update, context: ContextTypes.DEFAULT_TYPE):
+def observe_pending_crm_access(update: Update):
     client_lookup_authorized(update)
+    excel_sync_ui.observe_access(update)
+
+
+async def observe_crm_access(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    observe_pending_crm_access(update)
 
 
 def lookup_name_key(name: str) -> str:
@@ -2410,7 +2441,7 @@ def main():
         app = builder.build()
         app.add_error_handler(handle_application_error)
         app.add_handler(TypeHandler(
-            Update, crm_user_only(observe_client_lookup_access, on_rejection=client_lookup_authorized),
+            Update, crm_user_only(observe_crm_access, on_rejection=observe_pending_crm_access),
         ), group=-1)
 
         app.add_handler(CommandHandler(
@@ -2439,6 +2470,14 @@ def main():
         ))
         app.add_handler(CommandHandler("list_clients", crm_user_only(list_clients_command, command_name="list_clients")))
         app.add_handler(CommandHandler("client_import_template", owner_only(client_import_template_command, command_name="client_import_template")))
+        for command, callback in (
+            ("export_clients", export_clients_command),
+            ("sync_clients", sync_clients_command),
+            ("cancel_excel_sync", cancel_excel_sync_command),
+        ):
+            app.add_handler(CommandHandler(
+                command, owner_only(callback, command_name=command), filters=filters.UpdateType.MESSAGE,
+            ))
         app.add_handler(CommandHandler(
             "import_clients",
             owner_only(import_clients_command, command_name="import_clients"),
@@ -2523,7 +2562,7 @@ def main():
         app.add_handler(MessageHandler(
             filters.VOICE, crm_user_only(handle_voice_message, on_rejection=observe_client_delete_rejection),
         ))
-        app.add_handler(MessageHandler(filters.Document.ALL, owner_only(handle_client_import_document)))
+        app.add_handler(MessageHandler(filters.Document.ALL, owner_only(handle_client_document)))
         app.add_handler(MessageHandler(
             filters.TEXT & ~filters.COMMAND,
             crm_user_only(handle_message, on_rejection=observe_client_delete_rejection),
