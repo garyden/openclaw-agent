@@ -200,7 +200,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
     def sync_document(self, size=None):
         return Document('synthetic-file', 'synthetic-unique', file_name='edited.xlsx', file_size=size)
 
-    async def prepare_excel_confirmation(self, changes, *, deliver_confirmation=True):
+    async def prepare_excel_confirmation(self, changes, *, deliver_confirmation=True, after_export=None):
         import bot
 
         confirmation = self.lookup_preview_message(502)
@@ -208,6 +208,8 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(Message, 'reply_document', new=AsyncMock(return_value=preview)) as deliver:
             await self.dispatch('/export_clients')
             data = self.edit_sync_export(deliver.await_args.kwargs['document'].getvalue(), changes)
+            if after_export is not None:
+                after_export()
             await self.dispatch('/sync_clients')
 
             async def download(bot_instance, telegram_file, path, **kwargs):
@@ -223,6 +225,139 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                 finally:
                     self.reply.return_value, self.reply.side_effect = old_return, old_effect
         return confirmation, bot.excel_sync_ui.exports[(7, 70)].pending
+
+    async def test_excel_conflict_choices_are_one_use_and_final_apply_is_separate(self):
+        import bot
+
+        path = self.path.with_name('multi-conflict.xml')
+        manager = ClientManager(path)
+        manager.add_client('Synthetic Client', email='old@example.test', notes='Old note')
+        long_excel_value = 'Reviewed ' + 'x' * 500
+        with (patch('bot.crm', manager), patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.dict(os.environ, {'TELEGRAM_OWNER_IDS': '7,10'}),
+              patch.object(CallbackQuery, 'answer', new_callable=AsyncMock),
+              patch.object(ExtBot, 'edit_message_reply_markup', new_callable=AsyncMock),
+              patch.object(manager, 'apply_excel_merge_plan', wraps=manager.apply_excel_merge_plan) as apply):
+            first, pending = await self.prepare_excel_confirmation(
+                {'E2': 'excel@example.test', 'L2': long_excel_value},
+                after_export=lambda: manager.update_client('Synthetic Client', email='crm@example.test', notes='CRM note'),
+            )
+            self.assertIsNone(pending)
+            session = bot.excel_sync_ui.exports[(7, 70)]
+            review = session.review
+            self.assertEqual([conflict.field for conflict in review.conflicts], ['email', 'notes'])
+            self.assertIn('old@example.test', self.reply.await_args.args[0])
+            self.assertIn('crm@example.test', self.reply.await_args.args[0])
+            self.assertIn('excel@example.test', self.reply.await_args.args[0])
+            self.assertEqual(
+                [button.text for button in self.reply.await_args.kwargs['reply_markup'].inline_keyboard[0]],
+                ['Keep CRM', 'Use Excel', 'Cancel'],
+            )
+            before = path.read_bytes()
+            keep = f'xlc1:{review.token}:keep'
+            self.assertEqual('', await self.dispatch_lookup_callback(keep, first, user=10))
+            self.assertEqual('', await self.dispatch_lookup_callback(keep, self.lookup_preview_message(999)))
+            self.assertIs(review, session.review)
+            second = self.lookup_preview_message(503)
+            self.reply.return_value = second
+            self.assertIn('Conflict 2 of 2', await self.dispatch_lookup_callback(keep, first))
+            self.assertEqual(session.review.decisions[0].choice, 'keep_crm')
+            self.assertNotEqual(review.token, session.review.token)
+            self.assertEqual('', await self.dispatch_lookup_callback(keep, first))
+            self.assertEqual(path.read_bytes(), before)
+            apply.assert_not_called()
+
+            final_prompt = self.lookup_preview_message(505)
+            self.reply.return_value = final_prompt
+            with patch.object(Message, 'reply_document', new=AsyncMock(return_value=self.lookup_preview_message(504))) as deliver:
+                await self.dispatch_lookup_callback(f'xlc1:{session.review.token}:use', second)
+            final_text = deliver.await_args.kwargs['document'].getvalue().decode()
+            self.assertIn('Decision: Keep CRM', final_text)
+            self.assertIn('Decision: Use Excel', final_text)
+            self.assertIn(long_excel_value, final_text)
+            self.assertIsNone(session.review)
+            self.assertEqual(session.pending.message_id, final_prompt.message_id)
+            self.assertEqual(path.read_bytes(), before)
+            apply.assert_not_called()
+
+            manager.update_client('Synthetic Client', email='later@example.test')
+            command = f'/confirm_excel_sync {session.pending.token}'
+            self.assertIn('Excel sync applied', await self.dispatch(command))
+            apply.assert_called_once()
+            record = manager.get_client('Synthetic Client')
+            self.assertEqual(record['email'], 'later@example.test')
+            self.assertEqual(record['notes'], long_excel_value)
+            self.assertIn('No active Excel sync', await self.dispatch(command))
+
+    async def test_excel_conflict_review_stale_revoked_and_canceled_choices_do_not_apply(self):
+        import bot
+
+        manager = ClientManager(self.path.with_name('stale-conflict-review.xml'))
+        manager.add_client('Synthetic Client')
+        now = [100]
+        with (patch('bot.crm', manager), patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.dict(os.environ, {'TELEGRAM_OWNER_IDS': '7,10'}),
+              patch.object(bot.excel_sync_ui, 'monotonic', side_effect=lambda: now[0]),
+              patch.object(CallbackQuery, 'answer', new_callable=AsyncMock),
+              patch.object(ExtBot, 'edit_message_reply_markup', new_callable=AsyncMock),
+              patch.object(manager, 'apply_excel_merge_plan') as apply):
+            for scenario in ('stale', 'revoked', 'canceled', 'expired', 'superseded'):
+                with self.subTest(scenario=scenario):
+                    manager.update_client('Synthetic Client', notes='Original')
+                    prompt, _ = await self.prepare_excel_confirmation(
+                        {'L2': 'Proposed'}, after_export=lambda: manager.update_client('Synthetic Client', notes='Current'),
+                    )
+                    request = bot.excel_sync_ui.exports[(7, 70)].review
+                    data = f'xlc1:{request.token}:' + ('cancel' if scenario == 'canceled' else 'use')
+                    if scenario == 'stale':
+                        manager.update_client('Synthetic Client', notes='Changed again')
+                    elif scenario == 'expired':
+                        now[0] += bot.excel_sync_ui.CONFIRM_TTL_SECONDS
+                    elif scenario == 'superseded':
+                        await self.dispatch('/sync_clients')
+                    before = Path(manager.xml_path).read_bytes()
+                    if scenario == 'revoked':
+                        with patch.dict(os.environ, {'TELEGRAM_OWNER_IDS': '10'}):
+                            self.assertEqual('', await self.dispatch_lookup_callback(data, prompt))
+                    elif scenario in ('stale', 'canceled'):
+                        reply = await self.dispatch_lookup_callback(data, prompt)
+                        self.assertIn('changed' if scenario == 'stale' else 'canceled', reply)
+                    else:
+                        self.assertEqual('', await self.dispatch_lookup_callback(data, prompt))
+                    self.assertEqual('', await self.dispatch_lookup_callback(data, prompt))
+                    session = bot.excel_sync_ui.exports.get((7, 70))
+                    self.assertIsNone(session.review if session else None)
+                    self.assertIsNone(session.pending if session else None)
+                    self.assertEqual(Path(manager.xml_path).read_bytes(), before)
+            apply.assert_not_called()
+
+    async def test_excel_noop_conflict_and_invalid_workbook_never_offer_apply(self):
+        import bot
+
+        manager = ClientManager(self.path.with_name('noop-conflict-review.xml'))
+        manager.add_client('Synthetic Client')
+        with (patch('bot.crm', manager), patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.object(CallbackQuery, 'answer', new_callable=AsyncMock),
+              patch.object(ExtBot, 'edit_message_reply_markup', new_callable=AsyncMock),
+              patch.object(manager, 'apply_excel_merge_plan') as apply):
+            prompt, _ = await self.prepare_excel_confirmation(
+                {'L2': 'Excel'}, after_export=lambda: manager.update_client('Synthetic Client', notes='CRM'),
+            )
+            before = Path(manager.xml_path).read_bytes()
+            session = bot.excel_sync_ui.exports[(7, 70)]
+            with patch.object(Message, 'reply_document', new=AsyncMock(return_value=self.lookup_preview_message(504))) as deliver:
+                self.assertEqual('', await self.dispatch_lookup_callback(f'xlc1:{session.review.token}:keep', prompt))
+            self.assertIn('Decision: Keep CRM', deliver.await_args.kwargs['document'].getvalue().decode())
+            self.assertIsNone(session.pending)
+            self.assertEqual(Path(manager.xml_path).read_bytes(), before)
+
+            await self.prepare_excel_confirmation(
+                {'L2': 'Excel', 'K2': 'invalid'}, after_export=lambda: manager.update_client('Synthetic Client', notes='New CRM'),
+            )
+            session = bot.excel_sync_ui.exports[(7, 70)]
+            self.assertIsNone(session.review)
+            self.assertIsNone(session.pending)
+            apply.assert_not_called()
 
     async def test_excel_confirmation_buttons_and_slash_share_single_use_apply(self):
         import bot

@@ -1049,6 +1049,24 @@ async def handle_excel_sync_callback(update: Update, context: ContextTypes.DEFAU
         )
 
 
+async def handle_excel_conflict_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query is None:
+        return
+    origin = private_preview_callback(update)
+    action = (re.fullmatch(r"xlc1:([A-Za-z0-9_-]{32}):(keep|use|cancel)", origin.data, flags=re.ASCII)
+              if origin is not None else None)
+    handled = False
+    try:
+        if action is not None:
+            handled = await excel_sync_ui.resolve_conflict(update, origin.message, crm, action[1], action[2])
+    finally:
+        await finish_preview_callback(
+            query, context.bot, origin.message.chat.id if handled else None,
+            origin.message.message_id if handled else None, "Excel conflict review unavailable.",
+        )
+
+
 async def handle_client_lookup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if query is None:
@@ -2521,6 +2539,10 @@ def main():
         app.add_handler(CallbackQueryHandler(
             owner_only(handle_excel_sync_callback),
             pattern="^" + re.escape(excel_sync_ui.CALLBACK_PREFIX),
+        ))
+        app.add_handler(CallbackQueryHandler(
+            owner_only(handle_excel_conflict_callback),
+            pattern="^" + re.escape(excel_sync_ui.CONFLICT_CALLBACK_PREFIX),
         ))
         app.add_handler(CommandHandler(
             "import_clients",

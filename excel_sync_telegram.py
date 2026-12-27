@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 import json
 from pathlib import Path
@@ -16,13 +16,17 @@ from app_config import ConfigurationError, read_app_env
 from authorization import allowed_chat, authorized, rejection_category
 from client_manager import ExcelSyncError, ExcelSyncOutcomeUncertain
 from crm_logging import log_event
-from excel_sync import ExportBaseline, FIELDS, MAX_BYTES, MergePlan, WorkbookError, export_workbook, plan_merge, read_workbook
+from excel_sync import (
+    Conflict, ExportBaseline, FIELDS, MAX_BYTES, MergePlan, Resolution, UploadedWorkbook,
+    WorkbookError, export_workbook, plan_merge, read_workbook,
+)
 from voice_transcription import download_telegram_file
 
 
 EXPORT_TTL_SECONDS = 7 * 24 * 60 * 60
 CONFIRM_TTL_SECONDS = 300
 CALLBACK_PREFIX = "xls1:"
+CONFLICT_CALLBACK_PREFIX = "xlc1:"
 MAX_ACTIVE_EXPORTS = 4
 MAX_BASELINE_BYTES = 4 * 1024 * 1024
 MAX_PREVIEW_BYTES = 16 * 1024 * 1024
@@ -45,6 +49,8 @@ class ExportSession:
     upload: object | None = None
     receiving: bool = False
     pending: PendingSync | None = None
+    review: ConflictReview | None = None
+    reviewing: object | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -54,6 +60,17 @@ class PendingSync:
     token: str
     expires_at: float
     message_id: int
+
+
+@dataclass(frozen=True, repr=False)
+class ConflictReview:
+    upload: UploadedWorkbook
+    conflicts: tuple[Conflict, ...]
+    decisions: tuple[Resolution, ...]
+    expires_at: float
+    attachment_id: int
+    token: str = ""
+    message_id: int | None = None
 
 
 exports: dict[tuple[int, int], ExportSession] = {}
@@ -81,10 +98,10 @@ def can_confirm(update):
     return _environment(update) is not None
 
 
-def _live(update, key, session):
+def _live(update, key, session, *, callback=False):
     if exports.get(key) is not session:
         return False
-    if session.expires_at <= monotonic() or _environment(update) != session.environment:
+    if session.expires_at <= monotonic() or _environment(update, callback=callback) != session.environment:
         del exports[key]
         return False
     return True
@@ -101,11 +118,17 @@ def observe_access(update):
         environment = read_app_env()
     except ConfigurationError:
         environment = None
+    now = monotonic()
     for key, session in tuple(exports.items()):
-        if key[0] == user_id and (owner_revoked or not allowed_chat(key[1]) or session.environment != environment):
+        if key[0] != user_id:
+            continue
+        if owner_revoked or not allowed_chat(key[1]) or session.environment != environment:
             del exports[key]
-        elif key[0] == user_id and session.pending is not None and session.pending.expires_at <= monotonic():
+            continue
+        if session.pending is not None and session.pending.expires_at <= now:
             session.pending = None
+        if session.review is not None and session.review.expires_at <= now:
+            session.review = None
 
 
 def has_upload_session(update):
@@ -158,6 +181,8 @@ async def start_upload(update):
         return
     ticket = object()
     session.pending = None
+    session.review = None
+    session.reviewing = None
     session.upload = ticket
     session.receiving = True
     delivered = False
@@ -178,7 +203,7 @@ async def cancel(update):
         return
     session = exports.pop(_key(update), None)
     await update.message.reply_text("Excel sync canceled. No CRM records were changed.")
-    return session.pending if session is not None else None
+    return (session.pending or session.review) if session is not None else None
 
 
 def claim(update, token: str, *, message_id: int | None = None) -> PendingSync | None:
@@ -220,7 +245,7 @@ def apply_claimed(update, crm, pending: PendingSync, *, callback=False) -> str:
     return f"Excel sync applied. Updated: {updated}. Added: {added}."
 
 
-def _preview(plan, baseline):
+def _preview(plan, baseline, decisions=()):
     labels = {row.client_id: dict(zip(FIELDS, row.values))["name"] for _, row in baseline.rows}
     updates = plan.updates if plan.ready else plan.preview_updates
     additions = plan.new_clients if plan.ready else plan.preview_new_clients
@@ -252,10 +277,121 @@ def _preview(plan, baseline):
         line(f"  Export: {value(conflict.original)}")
         line(f"  CRM: {value(conflict.current)}")
         line(f"  Workbook: {value(conflict.proposed)}")
+    for decision in decisions:
+        conflict = decision.conflict
+        choice = "Keep CRM" if decision.choice == "keep_crm" else "Use Excel"
+        line(f"\nDecision: {choice} — {value(labels[conflict.client_id])} ({conflict.client_id}), {conflict.field}")
+        line(f"  Export: {value(conflict.original)}")
+        line(f"  CRM: {value(conflict.current)}")
+        line(f"  Workbook: {value(conflict.proposed)}")
     for error in plan.errors:
         line(f"\nError: {error}")
     output.seek(0)
     return output
+
+
+async def _offer_confirmation(message, session, plan, attachment, current):
+    if not plan.ready or not (plan.updates or plan.new_clients):
+        return
+    if not isinstance(attachment, Message):
+        raise WorkbookError("Could not bind the Excel preview.")
+    token = token_urlsafe(24)
+    expires_at = min(session.expires_at, monotonic() + CONFIRM_TTL_SECONDS)
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Confirm Sync", callback_data=f"{CALLBACK_PREFIX}{token}:confirm"),
+        InlineKeyboardButton("Cancel", callback_data=f"{CALLBACK_PREFIX}{token}:cancel"),
+    ]])
+    confirmation = await message.reply_text(
+        "Review the complete preview before confirming. This request expires in five minutes.\n"
+        f"/confirm_excel_sync {token}\n/cancel_excel_sync",
+        reply_markup=keyboard,
+        reply_parameters=ReplyParameters(message_id=attachment.message_id),
+    )
+    if current() and isinstance(confirmation, Message) and monotonic() < expires_at:
+        session.pending = PendingSync(plan, session.environment, token, expires_at, confirmation.message_id)
+
+
+async def _offer_conflict(message, session, review, current):
+    conflict = review.conflicts[len(review.decisions)]
+    row = next(row for _, row in session.baseline.rows if row.client_id == conflict.client_id)
+
+    def display(text):
+        full = json.dumps(text, ensure_ascii=False)
+        return full if len(full) <= 350 else full[:350] + "… (full value in attachment)"
+
+    token = token_urlsafe(24)
+    prefix = f"{CONFLICT_CALLBACK_PREFIX}{token}:"
+    prompt = await message.reply_text(
+        f"Conflict {len(review.decisions) + 1} of {len(review.conflicts)}\n"
+        f"Client: {display(row.values[FIELDS.index('name')])}\nField: {conflict.field}\n"
+        f"Original: {display(conflict.original)}\nCRM: {display(conflict.current)}\n"
+        f"Excel: {display(conflict.proposed)}",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("Keep CRM", callback_data=prefix + "keep"),
+            InlineKeyboardButton("Use Excel", callback_data=prefix + "use"),
+            InlineKeyboardButton("Cancel", callback_data=prefix + "cancel"),
+        ]]),
+        reply_parameters=ReplyParameters(message_id=review.attachment_id),
+    )
+    if current() and isinstance(prompt, Message) and monotonic() < review.expires_at:
+        session.review = replace(review, token=token, message_id=prompt.message_id)
+
+
+async def resolve_conflict(update, message, crm, token, action):
+    """Claim a single choice, then replan without writing CRM."""
+    key = _key(update)
+    session = exports.get(key)
+    review = session.review if session is not None else None
+    if (review is None or review.token != token or review.message_id != message.message_id
+            or review.upload.export_id != session.baseline.export_id
+            or not _live(update, key, session, callback=True)):
+        return False
+    session.review = None
+    if monotonic() >= review.expires_at:
+        return False
+    if action == "cancel":
+        del exports[key]
+        await message.reply_text("Excel sync canceled. No CRM records were changed.")
+        return True
+    ticket = object()
+    session.reviewing = ticket
+
+    def current():
+        return (_live(update, key, session, callback=True) and session.reviewing is ticket
+                and monotonic() < review.expires_at)
+
+    try:
+        snapshot = crm.read_excel_sync_snapshot()
+        fresh = plan_merge(review.upload, session.baseline, snapshot)
+        if not current():
+            return True
+        if fresh.errors or fresh.conflicts != review.conflicts:
+            await message.reply_text("CRM conflict values changed. Run /sync_clients and upload again for a new review.")
+            return True
+        conflict = review.conflicts[len(review.decisions)]
+        decision = Resolution(conflict, "keep_crm" if action == "keep" else "use_excel")
+        decisions = (*review.decisions, decision)
+        if len(decisions) < len(review.conflicts):
+            await _offer_conflict(message, session, replace(review, decisions=decisions), current)
+            return True
+        plan = plan_merge(review.upload, session.baseline, snapshot, decisions)
+        preview = _preview(plan, session.baseline, decisions)
+        if not current():
+            return True
+        attachment = await message.reply_document(
+            document=preview, filename="crm_sync_final_preview.txt",
+            caption="Complete final Excel sync preview and conflict decisions. No CRM records have been changed.",
+        )
+        if current():
+            await _offer_confirmation(message, session, plan, attachment, current)
+    except Exception:
+        log_event("request_failed")
+        if current():
+            await message.reply_text("Could not complete the Excel review. Run /sync_clients and upload again.")
+    finally:
+        if session.reviewing is ticket:
+            session.reviewing = None
+    return True
 
 
 async def handle_document(update, context, crm) -> bool:
@@ -311,26 +447,17 @@ async def handle_document(update, context, crm) -> bool:
         )
         if not current():
             return True
-        if plan.ready and (plan.updates or plan.new_clients):
-            token = token_urlsafe(24)
-            expires_at = min(session.expires_at, monotonic() + CONFIRM_TTL_SECONDS)
-            keyboard = InlineKeyboardMarkup([[
-                InlineKeyboardButton("Confirm Sync", callback_data=f"{CALLBACK_PREFIX}{token}:confirm"),
-                InlineKeyboardButton("Cancel", callback_data=f"{CALLBACK_PREFIX}{token}:cancel"),
-            ]])
-            if not isinstance(sent_preview, Message):
-                raise WorkbookError("Could not bind the Excel preview.")
-            confirmation = await update.message.reply_text(
-                "Review the complete preview before confirming. This request expires in five minutes.\n"
-                f"/confirm_excel_sync {token}\n/cancel_excel_sync",
-                reply_markup=keyboard,
-                reply_parameters=ReplyParameters(message_id=sent_preview.message_id),
-            )
-            if not current():
-                return True
-            if isinstance(confirmation, Message) and monotonic() < expires_at:
-                session.pending = PendingSync(plan, session.environment, token, expires_at, confirmation.message_id)
-        session.upload = None
+        if plan.conflicts and not plan.errors:
+            if isinstance(sent_preview, Message):
+                review = ConflictReview(
+                    upload, plan.conflicts, (), min(session.expires_at, monotonic() + CONFIRM_TTL_SECONDS),
+                    sent_preview.message_id,
+                )
+                await _offer_conflict(update.message, session, review, current)
+        else:
+            await _offer_confirmation(update.message, session, plan, sent_preview, current)
+        if current():
+            session.upload = None
     except Exception:
         log_event("request_failed")
         if current():
