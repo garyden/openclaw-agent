@@ -1,20 +1,28 @@
-"""Owner-only Excel export and preview sessions. No CRM mutation entry point."""
+"""Owner-only Excel export, preview, and confirmation sessions."""
+from __future__ import annotations
+
 import asyncio
 from dataclasses import dataclass
 from io import BytesIO
 import json
 from pathlib import Path
+from secrets import token_urlsafe
 from tempfile import TemporaryDirectory
 from time import monotonic
 
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters
+
 from app_config import ConfigurationError, read_app_env
 from authorization import allowed_chat, authorized, rejection_category
+from client_manager import ExcelSyncError, ExcelSyncOutcomeUncertain
 from crm_logging import log_event
-from excel_sync import ExportBaseline, FIELDS, MAX_BYTES, WorkbookError, export_workbook, plan_merge, read_workbook
+from excel_sync import ExportBaseline, FIELDS, MAX_BYTES, MergePlan, WorkbookError, export_workbook, plan_merge, read_workbook
 from voice_transcription import download_telegram_file
 
 
 EXPORT_TTL_SECONDS = 7 * 24 * 60 * 60
+CONFIRM_TTL_SECONDS = 300
+CALLBACK_PREFIX = "xls1:"
 MAX_ACTIVE_EXPORTS = 4
 MAX_BASELINE_BYTES = 4 * 1024 * 1024
 MAX_PREVIEW_BYTES = 16 * 1024 * 1024
@@ -36,6 +44,16 @@ class ExportSession:
     baseline: ExportBaseline | None = None
     upload: object | None = None
     receiving: bool = False
+    pending: PendingSync | None = None
+
+
+@dataclass(frozen=True, repr=False)
+class PendingSync:
+    plan: MergePlan
+    environment: str
+    token: str
+    expires_at: float
+    message_id: int
 
 
 exports: dict[tuple[int, int], ExportSession] = {}
@@ -48,8 +66,8 @@ def _key(update):
     return (user.id, chat.id) if user is not None and chat is not None else None
 
 
-def _environment(update):
-    if (update.message is None or not authorized(update)
+def _environment(update, *, callback=False):
+    if ((not callback and update.message is None) or not authorized(update)
             or getattr(update.effective_chat, "type", None) != "private"):
         return None
     try:
@@ -57,6 +75,10 @@ def _environment(update):
     except ConfigurationError:
         return None
     return environment if environment in {"development", "testing"} else None
+
+
+def can_confirm(update):
+    return _environment(update) is not None
 
 
 def _live(update, key, session):
@@ -82,6 +104,8 @@ def observe_access(update):
     for key, session in tuple(exports.items()):
         if key[0] == user_id and (owner_revoked or not allowed_chat(key[1]) or session.environment != environment):
             del exports[key]
+        elif key[0] == user_id and session.pending is not None and session.pending.expires_at <= monotonic():
+            session.pending = None
 
 
 def has_upload_session(update):
@@ -133,6 +157,7 @@ async def start_upload(update):
         await update.message.reply_text("Use /export_clients to obtain an active Excel workbook first.")
         return
     ticket = object()
+    session.pending = None
     session.upload = ticket
     session.receiving = True
     delivered = False
@@ -151,8 +176,48 @@ async def start_upload(update):
 async def cancel(update):
     if _environment(update) is None:
         return
-    exports.pop(_key(update), None)
+    session = exports.pop(_key(update), None)
     await update.message.reply_text("Excel sync canceled. No CRM records were changed.")
+    return session.pending if session is not None else None
+
+
+def claim(update, token: str, *, message_id: int | None = None) -> PendingSync | None:
+    """Consume the one approval and retire its export synchronously."""
+    key = _key(update)
+    session = exports.get(key)
+    if session is None or session.pending is None or session.baseline is None:
+        return None
+    pending = session.pending
+    if (pending.token != token or pending.plan.export_id != session.baseline.export_id
+            or (message_id is not None and pending.message_id != message_id)):
+        return None
+    environment = _environment(update, callback=message_id is not None)
+    if environment != pending.environment:
+        observe_access(update)
+        return None
+    if monotonic() >= pending.expires_at:
+        session.pending = None
+        return None
+    del exports[key]
+    return pending
+
+
+def apply_claimed(update, crm, pending: PendingSync, *, callback=False) -> str:
+    def may_apply():
+        if _environment(update, callback=callback) != pending.environment:
+            observe_access(update)
+            return False
+        return monotonic() < pending.expires_at
+
+    try:
+        updated, added = crm.apply_excel_merge_plan(pending.plan, may_apply=may_apply)
+    except ExcelSyncOutcomeUncertain:
+        log_event("request_failed")
+        return "Excel sync may have been written. Verify the CRM before starting a new export."
+    except ExcelSyncError:
+        log_event("request_failed")
+        return "Excel sync was not applied. Check the CRM and start a new export."
+    return f"Excel sync applied. Updated: {updated}. Added: {added}."
 
 
 def _preview(plan, baseline):
@@ -240,12 +305,32 @@ async def handle_document(update, context, crm) -> bool:
         preview = _preview(plan, session.baseline)
         if not current():
             return True
-        await update.message.reply_document(
+        sent_preview = await update.message.reply_document(
             document=preview, filename="crm_sync_preview.txt",
-            caption="Complete Excel sync preview. No CRM records were changed. No apply action is available.",
+            caption="Complete Excel sync preview. No CRM records have been changed.",
         )
-        if current():
-            session.upload = None
+        if not current():
+            return True
+        if plan.ready and (plan.updates or plan.new_clients):
+            token = token_urlsafe(24)
+            expires_at = min(session.expires_at, monotonic() + CONFIRM_TTL_SECONDS)
+            keyboard = InlineKeyboardMarkup([[
+                InlineKeyboardButton("Confirm Sync", callback_data=f"{CALLBACK_PREFIX}{token}:confirm"),
+                InlineKeyboardButton("Cancel", callback_data=f"{CALLBACK_PREFIX}{token}:cancel"),
+            ]])
+            if not isinstance(sent_preview, Message):
+                raise WorkbookError("Could not bind the Excel preview.")
+            confirmation = await update.message.reply_text(
+                "Review the complete preview before confirming. This request expires in five minutes.\n"
+                f"/confirm_excel_sync {token}\n/cancel_excel_sync",
+                reply_markup=keyboard,
+                reply_parameters=ReplyParameters(message_id=sent_preview.message_id),
+            )
+            if not current():
+                return True
+            if isinstance(confirmation, Message) and monotonic() < expires_at:
+                session.pending = PendingSync(plan, session.environment, token, expires_at, confirmation.message_id)
+        session.upload = None
     except Exception:
         log_event("request_failed")
         if current():

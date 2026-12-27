@@ -420,7 +420,25 @@ async def sync_clients_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def cancel_excel_sync_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await excel_sync_ui.cancel(update)
+    pending = await excel_sync_ui.cancel(update)
+    if pending is not None:
+        await clear_preview_keyboard(context.bot, update.effective_chat.id, pending.message_id)
+
+
+async def confirm_excel_sync_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:
+        return
+    parts = (update.message.text or "").split()
+    pending = excel_sync_ui.claim(update, parts[1]) if len(parts) == 2 else None
+    if pending is None:
+        if excel_sync_ui.can_confirm(update):
+            await update.message.reply_text("No active Excel sync matches this request. Use the confirmation command from your preview.")
+        return
+    feedback = excel_sync_ui.apply_claimed(update, crm, pending)
+    try:
+        await update.message.reply_text(feedback)
+    finally:
+        await clear_preview_keyboard(context.bot, update.effective_chat.id, pending.message_id)
 
 
 async def handle_client_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1008,6 +1026,27 @@ async def finish_preview_callback(query, bot, chat_id: int | None, message_id: i
     finally:
         if message_id is not None:
             await clear_preview_keyboard(bot, chat_id, message_id)
+
+
+async def handle_excel_sync_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query is None:
+        return
+    origin = private_preview_callback(update)
+    action = (re.fullmatch(r"xls1:([A-Za-z0-9_-]{32}):(confirm|cancel)", origin.data, flags=re.ASCII)
+              if origin is not None else None)
+    pending = excel_sync_ui.claim(update, action[1], message_id=query.message.message_id) if action else None
+    try:
+        if pending is not None:
+            feedback = (excel_sync_ui.apply_claimed(update, crm, pending, callback=True) if action[2] == "confirm"
+                        else "Excel sync canceled. No CRM records were changed.")
+            await query.message.reply_text(feedback)
+    finally:
+        await finish_preview_callback(
+            query, context.bot, query.message.chat.id if pending is not None else None,
+            pending.message_id if pending is not None else None,
+            "Excel sync request unavailable.",
+        )
 
 
 async def handle_client_lookup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2474,10 +2513,15 @@ def main():
             ("export_clients", export_clients_command),
             ("sync_clients", sync_clients_command),
             ("cancel_excel_sync", cancel_excel_sync_command),
+            ("confirm_excel_sync", confirm_excel_sync_command),
         ):
             app.add_handler(CommandHandler(
                 command, owner_only(callback, command_name=command), filters=filters.UpdateType.MESSAGE,
             ))
+        app.add_handler(CallbackQueryHandler(
+            owner_only(handle_excel_sync_callback),
+            pattern="^" + re.escape(excel_sync_ui.CALLBACK_PREFIX),
+        ))
         app.add_handler(CommandHandler(
             "import_clients",
             owner_only(import_clients_command, command_name="import_clients"),

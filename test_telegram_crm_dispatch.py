@@ -200,6 +200,222 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
     def sync_document(self, size=None):
         return Document('synthetic-file', 'synthetic-unique', file_name='edited.xlsx', file_size=size)
 
+    async def prepare_excel_confirmation(self, changes, *, deliver_confirmation=True):
+        import bot
+
+        confirmation = self.lookup_preview_message(502)
+        preview = self.lookup_preview_message(501)
+        with patch.object(Message, 'reply_document', new=AsyncMock(return_value=preview)) as deliver:
+            await self.dispatch('/export_clients')
+            data = self.edit_sync_export(deliver.await_args.kwargs['document'].getvalue(), changes)
+            await self.dispatch('/sync_clients')
+
+            async def download(bot_instance, telegram_file, path, **kwargs):
+                path.write_bytes(data)
+
+            effect = None if deliver_confirmation else NetworkError('Synthetic confirmation delivery failure')
+            with (patch.object(bot.excel_sync_ui, 'download_telegram_file', new=download),
+                  patch.object(ExtBot, 'get_file', new_callable=AsyncMock)):
+                old_return, old_effect = self.reply.return_value, self.reply.side_effect
+                self.reply.return_value, self.reply.side_effect = confirmation, effect
+                try:
+                    await self.dispatch(None, document=self.sync_document(len(data)))
+                finally:
+                    self.reply.return_value, self.reply.side_effect = old_return, old_effect
+        return confirmation, bot.excel_sync_ui.exports[(7, 70)].pending
+
+    async def test_excel_confirmation_buttons_and_slash_share_single_use_apply(self):
+        import bot
+
+        manager = ClientManager(self.path.with_name('sync-confirmation.xml'))
+        manager.add_client('Synthetic Client', notes='Old note')
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def acknowledge(*args, **kwargs):
+            entered.set()
+            await resume.wait()
+
+        with (patch('bot.crm', manager), patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.object(CallbackQuery, 'answer', new=AsyncMock(side_effect=acknowledge)),
+              patch.object(ExtBot, 'edit_message_reply_markup', new_callable=AsyncMock) as edit,
+              patch.object(manager, 'apply_excel_merge_plan', wraps=manager.apply_excel_merge_plan) as apply):
+            message, pending = await self.prepare_excel_confirmation(
+                {'L2': 'Reviewed note', 'A3': 'NEW', 'D3': 'Synthetic Addition'})
+            keyboard = self.reply.await_args.kwargs['reply_markup'].inline_keyboard
+            self.assertEqual(self.reply.await_args.kwargs['reply_parameters'].message_id, 501)
+            confirm, cancel = keyboard[0]
+            self.assertEqual((confirm.text, cancel.text), ('Confirm Sync', 'Cancel'))
+            self.assertEqual(pending.message_id, message.message_id)
+            self.assertEqual(manager.get_client('Synthetic Client')['notes'], 'Old note')
+
+            button = asyncio.create_task(self.dispatch_lookup_callback(confirm.callback_data, message))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                self.assertEqual(manager.get_client('Synthetic Client')['notes'], 'Reviewed note')
+                self.assertIsNotNone(manager.get_client('Synthetic Addition'))
+                self.assertIn('No active Excel sync', await self.dispatch(f'/confirm_excel_sync {pending.token}'))
+            finally:
+                resume.set()
+                await asyncio.wait_for(button, 2)
+            self.assertEqual('', await self.dispatch_lookup_callback(confirm.callback_data, message))
+            apply.assert_called_once()
+            edit.assert_awaited_once()
+            self.assertFalse(bot.excel_sync_ui.exports)
+
+            message, pending = await self.prepare_excel_confirmation({'L2': 'Changed again'})
+            self.assertIn('Excel sync applied', await self.dispatch(f'/confirm_excel_sync {pending.token}'))
+            self.assertEqual('', await self.dispatch_lookup_callback(f'xls1:{pending.token}:confirm', message))
+            self.assertEqual(2, apply.call_count)
+
+    async def test_excel_confirmation_rejects_wrong_origins_and_retires_on_cancel(self):
+        import bot
+
+        with (patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.dict(os.environ, {'TELEGRAM_OWNER_IDS': '7,10', 'TELEGRAM_ALLOWED_CHAT_IDS': '70,71'}),
+              patch.object(CallbackQuery, 'answer', new_callable=AsyncMock),
+              patch.object(ExtBot, 'edit_message_reply_markup', new_callable=AsyncMock),
+              patch.object(self.crm, 'apply_excel_merge_plan') as apply):
+            message, pending = await self.prepare_excel_confirmation({'L2': 'Reviewed'})
+            data = f'xls1:{pending.token}:confirm'
+            for payload, origin, user in (
+                (data, message, 10), (data, message, 99),
+                (data, self.lookup_preview_message(501), 7),
+                (data, self.lookup_preview_message(502, chat=71), 7),
+                (data, self.lookup_preview_message(502, chat_type=Chat.GROUP), 7),
+                (data, self.lookup_preview_message(502, author=User(9999, 'Other bot', True)), 7),
+                (f'xls1:{"Z" * 32}:confirm', message, 7),
+                (f'xls1:{pending.token}:other', message, 7),
+            ):
+                self.assertEqual('', await self.dispatch_lookup_callback(payload, origin, user=user))
+                self.assertIs(pending, bot.excel_sync_ui.exports[(7, 70)].pending)
+            self.assertIn('Excel sync canceled', await self.dispatch_lookup_callback(
+                f'xls1:{pending.token}:cancel', message))
+            self.assertIn('No active Excel sync', await self.dispatch(f'/confirm_excel_sync {pending.token}'))
+            self.assertFalse(bot.excel_sync_ui.exports)
+            apply.assert_not_called()
+
+    async def test_excel_confirmation_expiry_supersession_revocation_and_failed_delivery(self):
+        import bot
+
+        now = [100]
+        with (patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.dict(os.environ, {'TELEGRAM_OWNER_IDS': '7,10'}),
+              patch.object(bot.excel_sync_ui, 'monotonic', side_effect=lambda: now[0]),
+              patch.object(Message, 'reply_document', new_callable=AsyncMock),
+              patch.object(CallbackQuery, 'answer', new_callable=AsyncMock),
+              patch.object(self.crm, 'apply_excel_merge_plan') as apply):
+            for scenario in ('expiry', 'new upload', 'new export', 'revocation'):
+                with self.subTest(scenario=scenario):
+                    message, pending = await self.prepare_excel_confirmation({'L2': 'Reviewed'})
+                    if scenario == 'expiry':
+                        now[0] += 300
+                    elif scenario == 'new upload':
+                        await self.dispatch('/sync_clients')
+                    elif scenario == 'new export':
+                        await self.dispatch('/export_clients')
+                    else:
+                        with patch.dict(os.environ, {'TELEGRAM_OWNER_IDS': '10'}):
+                            self.assertEqual('', await self.dispatch('/confirm_excel_sync ' + pending.token))
+                    self.assertEqual('', await self.dispatch_lookup_callback(f'xls1:{pending.token}:confirm', message))
+                    self.assertIn('No active Excel sync', await self.dispatch('/confirm_excel_sync ' + pending.token))
+            _, no_op = await self.prepare_excel_confirmation({})
+            self.assertIsNone(no_op)
+            _, failed = await self.prepare_excel_confirmation({'L2': 'Reviewed'}, deliver_confirmation=False)
+            self.assertIsNone(failed)
+            apply.assert_not_called()
+
+    async def test_excel_confirmation_cannot_be_claimed_while_its_message_is_in_flight(self):
+        import bot
+
+        entered, resume = asyncio.Event(), asyncio.Event()
+        tokens = []
+        preview, confirmation = self.lookup_preview_message(501), self.lookup_preview_message(502)
+
+        async def send_text(text, **kwargs):
+            if 'reply_markup' in kwargs:
+                tokens.append(kwargs['reply_markup'].inline_keyboard[0][0].callback_data.split(':')[1])
+                entered.set()
+                await resume.wait()
+            return confirmation
+
+        with (patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.object(Message, 'reply_document', new=AsyncMock(return_value=preview)) as deliver,
+              patch.object(ExtBot, 'get_file', new_callable=AsyncMock),
+              patch.object(self.crm, 'apply_excel_merge_plan') as apply):
+            await self.dispatch('/export_clients')
+            data = self.edit_sync_export(deliver.await_args.kwargs['document'].getvalue(), {'L2': 'Reviewed'})
+            await self.dispatch('/sync_clients')
+
+            async def download(bot_instance, telegram_file, path, **kwargs):
+                path.write_bytes(data)
+
+            with patch.object(bot.excel_sync_ui, 'download_telegram_file', new=download):
+                deliver.side_effect = NetworkError('Synthetic preview delivery failure')
+                await self.dispatch(None, document=self.sync_document())
+                self.assertIsNone(bot.excel_sync_ui.exports[(7, 70)].pending)
+                deliver.side_effect = None
+                self.reply.side_effect = send_text
+                uploading = asyncio.create_task(self.dispatch(None, document=self.sync_document()))
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    self.assertIn('No active Excel sync', await self.dispatch(f'/confirm_excel_sync {tokens[0]}'))
+                    self.assertIn('Excel sync canceled', await self.dispatch('/cancel_excel_sync'))
+                finally:
+                    resume.set()
+                    await asyncio.wait_for(uploading, 2)
+                self.assertFalse(bot.excel_sync_ui.exports)
+                apply.assert_not_called()
+
+    async def test_excel_confirmation_rechecks_lock_authorization_staleness_and_uncertainty(self):
+        import bot
+        import client_manager
+        import crm_storage
+
+        path = self.path.with_name('confirmed-sync-lock.xml')
+        manager = ClientManager(path)
+        manager.add_client('Synthetic Client', notes='Original')
+        lock = client_manager.memory_write_transaction
+        now = [100]
+        with (patch('bot.crm', manager), patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.dict(os.environ, {'TELEGRAM_OWNER_IDS': '7,10'}),
+              patch.object(bot.excel_sync_ui, 'monotonic', side_effect=lambda: now[0]),
+              patch.object(ExtBot, 'edit_message_reply_markup', new_callable=AsyncMock)):
+            for outcome in ('revoked', 'expired', 'stale', 'uncertain'):
+                with self.subTest(outcome=outcome):
+                    _, pending = await self.prepare_excel_confirmation({'L2': 'Reviewed'})
+                    command = f'/confirm_excel_sync {pending.token}'
+                    if outcome == 'stale':
+                        manager.update_client('Synthetic Client', notes='Concurrent edit')
+                    before = path.read_bytes()
+
+                    @contextmanager
+                    def change_under_lock(memory_path):
+                        with lock(memory_path):
+                            if outcome == 'revoked':
+                                os.environ['TELEGRAM_OWNER_IDS'] = '10'
+                            elif outcome == 'expired':
+                                now[0] += 300
+                            yield
+
+                    with patch('client_manager.memory_write_transaction', side_effect=change_under_lock):
+                        if outcome == 'uncertain':
+                            real_replace = crm_storage.os.replace
+
+                            def replace_then_fail(*args):
+                                real_replace(*args)
+                                raise OSError('Synthetic uncertainty')
+
+                            with patch.object(crm_storage.os, 'replace', side_effect=replace_then_fail) as replace:
+                                self.assertIn('may have been written', await self.dispatch(command))
+                                replace.assert_called_once()
+                        else:
+                            self.assertIn('was not applied', await self.dispatch(command))
+                            self.assertEqual(before, path.read_bytes())
+                    os.environ['TELEGRAM_OWNER_IDS'] = '7,10'
+                    self.assertFalse(bot.excel_sync_ui.exports)
+                    self.assertIn('No active Excel sync', await self.dispatch(command))
+            self.assertEqual(manager.get_client('Synthetic Client')['notes'], 'Reviewed')
+
     async def test_excel_round_trip_delivers_complete_preview_without_writing(self):
         import bot
         from excel_sync import FIELDS
@@ -234,6 +450,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
             preview = deliver.await_args.kwargs['document'].getvalue().decode()
             self.assertIn('Additions: 27 | Updates: 1 | Conflicts: 1', preview)
             self.assertIn('Synthetic Addition 29', preview)
+            self.assertIsNone(bot.excel_sync_ui.exports[(7, 70)].pending)
             self.assertIn('"Old note" -> "New note"', preview)
             for value in ('old@example.test', 'crm@example.test', 'excel@example.test'):
                 self.assertIn(value, preview)
