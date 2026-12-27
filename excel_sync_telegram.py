@@ -12,7 +12,7 @@ from time import monotonic
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters
 
-from app_config import ConfigurationError, read_app_env
+from app_config import excel_sync_environment
 from authorization import allowed_chat, authorized, rejection_category
 from client_manager import ExcelSyncError, ExcelSyncOutcomeUncertain
 from crm_logging import log_event
@@ -83,15 +83,21 @@ def _key(update):
     return (user.id, chat.id) if user is not None and chat is not None else None
 
 
+def _enabled_environment():
+    environment = excel_sync_environment()
+    if environment != "production":
+        for key, session in tuple(exports.items()):
+            if session.environment == "production":
+                del exports[key]
+    return environment
+
+
 def _environment(update, *, callback=False):
+    environment = _enabled_environment()
     if ((not callback and update.message is None) or not authorized(update)
             or getattr(update.effective_chat, "type", None) != "private"):
         return None
-    try:
-        environment = read_app_env()
-    except ConfigurationError:
-        return None
-    return environment if environment in {"development", "testing"} else None
+    return environment
 
 
 def can_confirm(update):
@@ -102,22 +108,19 @@ def _live(update, key, session, *, callback=False):
     if exports.get(key) is not session:
         return False
     if session.expires_at <= monotonic() or _environment(update, callback=callback) != session.environment:
-        del exports[key]
+        exports.pop(key, None)
         return False
     return True
 
 
 def observe_access(update):
     """Retire this actor's affected sessions even when a handler rejects access."""
+    environment = _enabled_environment()
     user = getattr(update, "effective_user", None)
     user_id = getattr(user, "id", None)
     if type(user_id) is not int or user_id <= 0 or getattr(user, "is_bot", None) is not False:
         return
     owner_revoked = rejection_category(update) == "owner_not_allowed"
-    try:
-        environment = read_app_env()
-    except ConfigurationError:
-        environment = None
     now = monotonic()
     for key, session in tuple(exports.items()):
         if key[0] != user_id:

@@ -57,6 +57,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
             path.write_bytes(b'synthetic audio')
 
         self.patches = [patch.dict('os.environ', ENV, clear=True), patch('bot.initialize_runtime'),
+                        patch('app_config._excel_sync_startup', None),
                         patch('bot.TOKEN', '123456:synthetic-token'), patch('bot.crm', self.crm),
                         patch('bot.natural_crm', self.handler), patch('bot.voice_draft_diagnostics', self.probe),
                         patch('bot.pending_tours', set()), patch('bot.download_voice_file', new=download_fixture),
@@ -199,6 +200,99 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
 
     def sync_document(self, size=None):
         return Document('synthetic-file', 'synthetic-unique', file_name='edited.xlsx', file_size=size)
+
+    async def test_production_excel_requires_both_gates_and_an_allowed_private_owner(self):
+        import bot
+
+        flag = 'PRODUCTION_EXCEL_SYNC_ENABLED'
+        with (patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.dict(os.environ, {'APP_ENV': 'production', 'TELEGRAM_ALLOWED_USER_IDS': '8',
+                                      'TELEGRAM_ALLOWED_CHAT_IDS': '70,71', flag: 'true'}),
+              patch.object(Message, 'reply_document', new_callable=AsyncMock) as deliver,
+              patch.object(self.crm, 'read_excel_sync_snapshot', return_value=()) as snapshot):
+            for startup in (None, ('testing', True), ('production', False)):
+                with patch('app_config._excel_sync_startup', startup):
+                    self.assertEqual('', await self.dispatch('/export_clients'))
+            with patch('app_config._excel_sync_startup', ('production', True)):
+                for caller in ({'user': 8}, {'user': 99}, {'chat': 99},
+                               {'chat_type': Chat.GROUP}, {'chat_type': Chat.SUPERGROUP}):
+                    self.assertEqual('', await self.dispatch('/export_clients', **caller))
+                for disabled in ('false', 'malformed'):
+                    with patch.dict(os.environ, {flag: disabled}):
+                        self.assertEqual('', await self.dispatch('/export_clients'))
+                snapshot.assert_not_called()
+                deliver.assert_not_awaited()
+                await self.dispatch('/export_clients')
+                self.assertIn('Upload your edited', await self.dispatch('/sync_clients'))
+                snapshot.assert_called_once()
+                deliver.assert_awaited_once()
+
+    async def test_production_feature_disablement_retires_all_production_exports(self):
+        import bot
+
+        path = self.path.with_name('synthetic-production-disable.xml')
+        ClientManager(path).add_client('Synthetic Client')
+        flag = 'PRODUCTION_EXCEL_SYNC_ENABLED'
+        with (patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.dict(os.environ, {'APP_ENV': 'production', 'CRM_MEMORY_PATH': str(path), flag: 'true',
+                                      'TELEGRAM_OWNER_IDS': '7,10', 'TELEGRAM_ALLOWED_CHAT_IDS': '70,100'}),
+              patch('app_config._excel_sync_startup', ('production', True))):
+            manager = ClientManager(path)
+            with (patch('bot.crm', manager), patch.object(Message, 'reply_document', new_callable=AsyncMock),
+                  patch.object(manager, 'apply_excel_merge_plan', wraps=manager.apply_excel_merge_plan) as apply):
+                _, pending = await self.prepare_excel_confirmation({'L2': 'Reviewed'})
+                await self.dispatch('/export_clients', user=10, chat=100)
+                original = path.read_bytes()
+                self.assertEqual(len(bot.excel_sync_ui.exports), 2)
+                with patch.dict(os.environ, {flag: 'false'}):
+                    self.assertEqual('', await self.dispatch('/sync_clients', user=99))
+                self.assertFalse(bot.excel_sync_ui.exports)
+                self.assertIn('No active Excel sync', await self.dispatch(f'/confirm_excel_sync {pending.token}'))
+                self.assertEqual(path.read_bytes(), original)
+                apply.assert_not_called()
+
+    async def test_production_excel_rechecks_flag_and_owner_under_lock_and_replaces_once(self):
+        import bot
+        import client_manager
+        import crm_storage
+
+        path = self.path.with_name('synthetic-production-apply.xml')
+        ClientManager(path).add_client('Synthetic Client', notes='Existing')
+        flag = 'PRODUCTION_EXCEL_SYNC_ENABLED'
+        transaction = client_manager.memory_write_transaction
+        env = {'APP_ENV': 'production', 'CRM_MEMORY_PATH': str(path), flag: 'true',
+               'TELEGRAM_OWNER_IDS': '7,10'}
+        with (patch.dict(bot.excel_sync_ui.exports, {}, clear=True), patch.dict(os.environ, env),
+              patch('app_config._excel_sync_startup', ('production', True)),
+              patch.object(ExtBot, 'edit_message_reply_markup', new_callable=AsyncMock)):
+            manager = ClientManager(path)
+            with patch('bot.crm', manager):
+                for field, disabled in ((flag, 'false'), ('TELEGRAM_OWNER_IDS', '10')):
+                    _, pending = await self.prepare_excel_confirmation({'L2': 'Reviewed'})
+                    before = path.read_bytes()
+
+                    @contextmanager
+                    def revoke_under_lock(memory_path):
+                        with transaction(memory_path), patch.dict(os.environ, {field: disabled}):
+                            yield
+
+                    with (patch('client_manager.memory_write_transaction', side_effect=revoke_under_lock),
+                          patch.object(crm_storage.os, 'replace') as replace):
+                        command = f'/confirm_excel_sync {pending.token}'
+                        self.assertIn('was not applied', await self.dispatch(command))
+                        replace.assert_not_called()
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertIn('No active Excel sync', await self.dispatch(command))
+                _, pending = await self.prepare_excel_confirmation({'L2': 'Reviewed', 'A3': 'NEW',
+                                                                     'D3': 'Synthetic New Client'})
+                with (patch.object(crm_storage.os, 'replace', wraps=crm_storage.os.replace) as replace,
+                      patch.object(crm_storage, 'validate_production_memory',
+                                   wraps=crm_storage.validate_production_memory) as validate):
+                    self.assertIn('Updated: 1. Added: 1.', await self.dispatch(f'/confirm_excel_sync {pending.token}'))
+                    validate.assert_called_once_with(path.resolve())
+                    replace.assert_called_once()
+                self.assertEqual(manager.get_client('Synthetic Client')['notes'], 'Reviewed')
+                self.assertIsNotNone(manager.get_client('Synthetic New Client'))
 
     async def prepare_excel_confirmation(self, changes, *, deliver_confirmation=True, after_export=None):
         import bot

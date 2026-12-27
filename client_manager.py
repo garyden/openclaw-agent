@@ -2,14 +2,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from io import BytesIO
-
+import os
 import re
 import xml.etree.ElementTree as ET
 from difflib import get_close_matches
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from app_config import read_app_env, resolve_memory_path, validate_production_memory
+from app_config import excel_sync_environment, read_app_env, resolve_memory_path, validate_production_memory
 from client_identity import (
     ClientIdentity, ClientIdentityError, client_id_counts, identity_for, new_client_id,
     parse_memory_xml, uuid_key,
@@ -359,8 +359,13 @@ class ClientManager:
             return prepared
 
     def _require_excel_sync_environment(self) -> None:
-        if self._production or read_app_env() == "production":
-            raise ExcelSyncError("Excel synchronization is unavailable in Production.")
+        environment = excel_sync_environment()
+        if environment is None or self._production != (environment == "production"):
+            raise ExcelSyncError("Excel synchronization is unavailable in this environment.")
+        if self._production:
+            configured = Path(os.getenv("CRM_MEMORY_PATH", "").strip())
+            if not configured.is_absolute() or configured.resolve() != Path(self.xml_path):
+                raise ExcelSyncError("The configured CRM store has changed. Restart before using Excel synchronization.")
 
     def _excel_sync_snapshot(self, root):
         from excel_sync import SnapshotRow
@@ -415,6 +420,7 @@ class ClientManager:
             nonlocal replacement_possible
             if may_apply() is not True:
                 raise ExcelSyncError("Excel synchronization authorization was revoked.")
+            self._require_excel_sync_environment()
             replacement_possible = True
 
         try:
@@ -453,7 +459,7 @@ class ClientManager:
                         record = ET.SubElement(parent, "client", id=client_id)
                         self._write_client_fields(record, dict(zip(CLIENT_FIELDS, values, strict=True)))
                 content = self._serialize_excel_sync(root)
-                write_memory(path, content, durable=True, before_replace=before_replace)
+                write_memory(path, content, production=self._production, durable=True, before_replace=before_replace)
             return len(plan.updates), len(plan.new_clients)
         except Exception as error:
             if replacement_possible:

@@ -51,6 +51,25 @@ bot's private chat and keeps any pending private-chat request. A revoke and
 regrant entirely between authorization checks is unobservable. Use a
 configuration change and restart for operational revocation.
 
+### Owner Excel synchronization
+
+Excel export and round-trip sync require an Owner in an allowed private chat.
+Development and Testing support the workflow. Production requires
+`PRODUCTION_EXCEL_SYNC_ENABLED=true` in the service environment at startup
+and at the time of each operation, including the final locked write. The
+default is `false`. To enable it, configure the flag and restart the service.
+An observed disablement discards Production Excel sessions. Restoring the flag
+does not revive them. Restart also clears pending exports and approvals.
+
+Use `/export_clients`, edit the `Clients` sheet, then use `/sync_clients`
+and upload the workbook. Resolve any conflicts, review the complete final
+preview, then confirm. `/cancel_excel_sync` discards the session. The
+configured store must already have a valid, unique UUID for every client.
+Excel exports and previews may contain sensitive client data and are subject to
+Telegram and recipient retention. If the bot reports an uncertain write,
+verify the CRM before starting a new export. Legacy add-only import permissions
+and behavior are unchanged.
+
 All CRM commands and legacy property and memory commands share the selected
 store. Relative `CRM_MEMORY_PATH` overrides in development and testing resolve
 from the checkout. Development rejects a symlinked `memory/` directory, paths

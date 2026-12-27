@@ -24,7 +24,7 @@ from time import monotonic
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from openai import OpenAI
 
-from app_config import load_settings, read_app_env, ConfigurationError
+from app_config import load_settings, read_app_env, ConfigurationError, set_excel_sync_startup
 from authorization import (
     allowed_chat, authorized, client_delete_rejection, crm_user_only, owner_only,
     rejection_category, set_authorization_environment,
@@ -103,6 +103,7 @@ def initialize_runtime():
     settings = load_settings()
     crm = ClientManager(settings.crm_memory_path)
     set_authorization_environment(settings.app_env, settings.client_delete_user_ids)
+    set_excel_sync_startup(settings)
     TOKEN = settings.token
     VOICE_ENABLED = settings.voice_enabled
     VOICE_TRANSCRIPTION_MODEL = settings.voice_transcription_model

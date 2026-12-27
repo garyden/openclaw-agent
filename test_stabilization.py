@@ -25,6 +25,33 @@ def update(user=7, chat=7):
 
 
 class ConfigurationTest(unittest.TestCase):
+    def test_production_excel_sync_requires_valid_startup_and_current_opt_in(self):
+        import app_config
+
+        key = 'PRODUCTION_EXCEL_SYNC_ENABLED'
+        env = {**ENV, 'APP_ENV': 'production'}
+        with patch('app_config.resolve_memory_path', return_value=Path('/synthetic-memory.xml')):
+            disabled = read_settings(env)
+            enabled = read_settings({**env, key: 'true'})
+            with self.assertRaisesRegex(ConfigurationError, f'{key} must be true or false') as error:
+                read_settings({**env, key: 'synthetic-private-value'})
+            self.assertNotIn('synthetic-private-value', str(error.exception))
+        self.assertFalse(disabled.production_excel_sync_enabled)
+        self.assertTrue(enabled.production_excel_sync_enabled)
+        with patch('app_config._excel_sync_startup', None), patch.dict(os.environ, {**env, key: 'true'}, clear=True):
+            self.assertIsNone(app_config.excel_sync_environment())
+            app_config.set_excel_sync_startup(disabled)
+            app_config.set_excel_sync_startup(enabled)
+            self.assertIsNone(app_config.excel_sync_environment())
+        with patch('app_config._excel_sync_startup', None), patch.dict(os.environ, {**env, key: 'true'}, clear=True):
+            app_config.set_excel_sync_startup(enabled)
+            self.assertEqual(app_config.excel_sync_environment(), 'production')
+            for current in ('false', 'invalid', ''):
+                with patch.dict(os.environ, {key: current}):
+                    self.assertIsNone(app_config.excel_sync_environment())
+            with patch.dict(os.environ, {'APP_ENV': 'development'}):
+                self.assertIsNone(app_config.excel_sync_environment())
+
     def test_deny_missing_or_malformed_allowlists_without_values(self):
         for change in ({'TELEGRAM_OWNER_IDS': ''}, {'TELEGRAM_ALLOWED_CHAT_IDS': ''},
                        {'TELEGRAM_OWNER_IDS': 'private-value'},
@@ -252,6 +279,7 @@ with patch.object(dotenv, "dotenv_values", side_effect=AssertionError("dotenv lo
             env = {**ENV, 'APP_ENV': 'testing', 'CRM_MEMORY_PATH': str(path)}
             with (patch.dict(os.environ, env, clear=True),
                   patch('authorization._startup_authorization', None),
+                  patch('app_config._excel_sync_startup', None),
                   patch('bot.load_settings', side_effect=read_settings),
                   patch.object(bot, 'crm'), patch.object(bot, 'TOKEN')):
                 bot.initialize_runtime()

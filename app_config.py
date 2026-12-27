@@ -154,6 +154,38 @@ class Settings:
     client_delete_user_ids: frozenset[int] = field(default_factory=frozenset, repr=False)
     voice_transcription_model: str = 'gpt-transcribe'
     voice_enabled: bool = True
+    production_excel_sync_enabled: bool = False
+
+
+_excel_sync_startup: tuple[str, bool] | None = None
+
+
+def read_production_excel_sync_enabled(environ=None) -> bool:
+    env = os.environ if environ is None else environ
+    value = env.get('PRODUCTION_EXCEL_SYNC_ENABLED', 'false').strip().casefold()
+    if value not in {'true', 'false'}:
+        raise ConfigurationError('PRODUCTION_EXCEL_SYNC_ENABLED must be true or false')
+    return value == 'true'
+
+
+def set_excel_sync_startup(settings: Settings) -> None:
+    global _excel_sync_startup
+    if _excel_sync_startup is None:
+        _excel_sync_startup = (settings.app_env, settings.production_excel_sync_enabled)
+
+
+def excel_sync_environment() -> str | None:
+    """Return an eligible runtime environment, using the startup and live Production gates."""
+    try:
+        environment = read_app_env()
+        startup_env, startup_enabled = _excel_sync_startup or (None, False)
+        if environment == 'production' or startup_env == 'production':
+            if (environment != 'production' or startup_env != 'production'
+                    or not startup_enabled or not read_production_excel_sync_enabled()):
+                return None
+        return environment
+    except ConfigurationError:
+        return None
 
 
 def read_settings(environ=None) -> Settings:
@@ -176,6 +208,7 @@ def read_settings(environ=None) -> Settings:
     voice_enabled = env.get('VOICE_ENABLED', 'true').strip().casefold()
     if voice_enabled not in {'true', 'false'}:
         raise ConfigurationError('VOICE_ENABLED must be true or false')
+    production_excel_sync_enabled = read_production_excel_sync_enabled(env)
 
     smtp_fields = ('EMAIL_HOST', 'EMAIL_PORT', 'EMAIL_USER', 'EMAIL_PASSWORD')
     if any(env.get(key, '').strip() for key in smtp_fields):
@@ -207,7 +240,7 @@ def read_settings(environ=None) -> Settings:
         except (ZoneInfoNotFoundError, ValueError):
             raise ConfigurationError('DAILY_BRIEF_TIMEZONE must be a valid timezone') from None
     return Settings(token, owners, chats, app_env, resolve_memory_path(env), users, delete_users,
-                    voice_model, voice_enabled == 'true')
+                    voice_model, voice_enabled == 'true', production_excel_sync_enabled)
 
 
 def load_settings(env_path: Path | str | None = None) -> Settings:
