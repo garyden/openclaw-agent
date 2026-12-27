@@ -16,6 +16,8 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.styles import Alignment
+from openpyxl.utils import get_column_letter
 
 from client_identity import uuid_key
 from client_manager import CLIENT_FIELDS, DEFAULT_CLIENT, VALID_STATUSES
@@ -24,6 +26,13 @@ from client_manager import CLIENT_FIELDS, DEFAULT_CLIENT, VALID_STATUSES
 VERSION = "CRM-SYNC-1"
 FIELDS = tuple(CLIENT_FIELDS)
 HEADERS = ("client_uuid", "row_handle", "clear_fields", *FIELDS)
+_EXPORT_WIDTHS = {
+    "client_uuid": 38, "row_handle": 26, "clear_fields": 24,
+    "name": 26, "email": 34, "phone": 18, "address": 36, "budget": 16,
+    "areas": 26, "requirements": 44, "status": 16, "notes": 48,
+    "birthday": 13, "last_contact": 17, "next_followup": 17,
+}
+_WRAPPED_FIELDS = {"address", "areas", "requirements", "notes"}
 DATE_FIELDS = frozenset(("birthday", "last_contact", "next_followup"))
 CLEARABLE = frozenset(FIELDS) - {"name", "status"}
 MAX_ROWS = 500
@@ -170,15 +179,20 @@ def export_workbook(rows) -> tuple[bytes, ExportBaseline]:
     sheet = workbook.create_sheet("Clients")
     workbook.active = sheet
     sheet.append(HEADERS)
-    sheet.freeze_panes = "D2"
+    sheet.freeze_panes = "A2"
+    for column, header in enumerate(HEADERS, 1):
+        sheet.column_dimensions[get_column_letter(column)].width = _EXPORT_WIDTHS[header]
+    wrapped = Alignment(wrap_text=True, vertical="top")
     try:
         for number, (handle, row) in enumerate(baseline.rows, 2):
             if any(len(value) > MAX_CELL_LENGTH or ILLEGAL_CHARACTERS_RE.search(value) for value in row.values):
                 raise WorkbookError("Snapshot text exceeds workbook bounds.")
             sheet.append((row.client_id, handle, None, *row.values))
-            for cell in sheet[number]:
+            for header, cell in zip(HEADERS, sheet[number], strict=True):
                 if isinstance(cell.value, str):
                     cell.data_type = "s"
+                if header in _WRAPPED_FIELDS:
+                    cell.alignment = wrapped
         output = BytesIO()
         workbook.save(output)
     except WorkbookError:

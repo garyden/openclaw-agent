@@ -51,6 +51,71 @@ class ExcelSyncTest(unittest.TestCase):
         upload = sync.read_workbook(edit(self.data, {("Clients", key): value for key, value in changes.items()}))
         return sync.plan_merge(upload, self.baseline, [self.original] if current is None else current, resolutions)
 
+    def test_export_formatting_preserves_visible_columns_and_round_trips_as_noop(self):
+        workbook = load_workbook(BytesIO(self.data))
+        try:
+            sheet = workbook.active
+            headers = ("client_uuid", "row_handle", "clear_fields", "name", "email", "phone",
+                       "address", "budget", "areas", "requirements", "status", "notes",
+                       "birthday", "last_contact", "next_followup")
+            widths = (38, 26, 24, 26, 34, 18, 36, 16, 26, 44, 16, 48, 13, 17, 17)
+            self.assertEqual(sheet.title, "Clients")
+            self.assertEqual(sheet.freeze_panes, "A2")
+            self.assertEqual(tuple(cell.value for cell in sheet[1]), headers)
+            for header, cell, width in zip(headers, sheet[2], widths, strict=True):
+                with self.subTest(header=header):
+                    dimension = sheet.column_dimensions[cell.column_letter]
+                    self.assertEqual(dimension.width, width)
+                    self.assertFalse(dimension.hidden)
+                    wrapped = header in {"address", "areas", "requirements", "notes"}
+                    self.assertEqual(bool(cell.alignment.wrap_text), wrapped)
+                    self.assertEqual(cell.alignment.vertical, "top" if wrapped else None)
+            self.assertTrue(all(dimension.height is None for dimension in sheet.row_dimensions.values()))
+            self.assertIsNone(sheet.auto_filter.ref)
+            self.assertEqual(sheet["A2"].value, self.original.client_id)
+            self.assertEqual(sheet["B2"].value, self.baseline.rows[0][0])
+            self.assertIsNone(sheet["C2"].value)
+            output = BytesIO()
+            workbook.save(output)
+        finally:
+            workbook.close()
+        plan = sync.plan_merge(sync.read_workbook(output.getvalue()), self.baseline, [self.original])
+        self.assertTrue(plan.ready)
+        self.assertEqual((plan.updates, plan.new_clients), ((), ()))
+
+    def test_styled_export_supports_whole_row_sort_add_clear_and_concurrent_edit(self):
+        first = record(name="Synthetic Z", email="old@example.test", notes="Originally exported")
+        second = record(name="Synthetic A")
+        data, baseline = sync.export_workbook((first, second))
+        workbook = load_workbook(BytesIO(data))
+        try:
+            sheet = workbook["Clients"]
+            rows = list(sheet.iter_rows(min_row=2, values_only=True))
+            for row_number, values in enumerate(sorted(rows, key=lambda row: row[3]), 2):
+                for column, value in enumerate(values, 1):
+                    sheet.cell(row_number, column).value = value
+            sheet["C3"] = "email"
+            sheet["E3"] = None
+            sheet["A4"] = "NEW"
+            sheet["D4"] = "Synthetic New"
+            output = BytesIO()
+            workbook.save(output)
+        finally:
+            workbook.close()
+        uploaded = sync.read_workbook(output.getvalue())
+        self.assertEqual([(row.client_id, row.handle) for row in uploaded.rows],
+                         [(second.client_id, baseline.rows[1][0]),
+                          (first.client_id, baseline.rows[0][0]), ("NEW", "")])
+        current = record(first.client_id, name="Synthetic Z", email="old@example.test",
+                         notes="Changed in CRM")
+        plan = sync.plan_merge(uploaded, baseline, (current, second))
+        self.assertTrue(plan.ready)
+        self.assertEqual(plan.updates, (sync.Update(first.client_id, (
+            sync.FieldChange("email", "old@example.test", ""),
+        )),))
+        self.assertEqual([dict(zip(sync.FIELDS, values))["name"] for values in plan.new_clients],
+                         ["Synthetic New"])
+
     def test_literal_round_trip_and_untouched_legacy_values(self):
         upload = sync.read_workbook(self.data)
         self.assertEqual(tuple(value or "" for value in upload.rows[0].values), self.original.values)

@@ -33,9 +33,11 @@ MAX_PREVIEW_BYTES = 16 * 1024 * 1024
 DOWNLOAD_TIMEOUT_SECONDS = 20
 EXPORT_HELP = (
     "Edit the Clients sheet. Keep Sync, headers, UUIDs and row handles unchanged. "
-    "For a new client, enter NEW in client_uuid and leave row_handle blank. "
+    "Sort whole rows so each client's UUID and row_handle stay with their data. "
+    "To add a client, append a row, enter NEW in client_uuid, and leave row_handle and clear_fields blank. "
     "Blank existing cells leave CRM values unchanged. To clear an optional field, "
-    "blank its cell and list the column name in clear_fields (comma-separated). "
+    "blank its cell and list the exact column header in clear_fields (comma-separated). "
+    "Omitting rows does not delete clients. "
     "Use YYYY-MM-DD for dates. Run /sync_clients before uploading or /cancel_excel_sync to cancel. "
     "This export expires in seven days and can contain sensitive client information."
 )
