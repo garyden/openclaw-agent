@@ -3,7 +3,7 @@ from crm_logging import log_event
 from functools import wraps
 import os
 from time import monotonic
-from app_config import ConfigurationError, parse_ids, read_app_env, read_client_delete_grants
+from app_config import ConfigurationError, effective_excel_grants, parse_ids, read_app_env, read_client_delete_grants
 
 
 _startup_authorization: tuple[str, frozenset[int]] | None = None
@@ -55,6 +55,24 @@ def crm_authorized(update) -> bool:
     return rejection_category(update, allow_daily_users=True) is None
 
 
+def excel_user_permissions(user_id: int, environment: str | None) -> frozenset[str]:
+    """Return Excel permissions independent of chat, for checks and revocation."""
+    if environment is None or type(user_id) is not int or user_id <= 0:
+        return frozenset()
+    try:
+        owners = parse_ids(os.getenv('TELEGRAM_OWNER_IDS', ''), 'TELEGRAM_OWNER_IDS', positive=True)
+    except ConfigurationError:
+        return frozenset()
+    if not owners:
+        return frozenset()
+    if user_id in owners:
+        return frozenset({'owner', 'export', 'sync'})
+    if environment != 'production':
+        return frozenset()
+    exports, syncs = effective_excel_grants()
+    return frozenset(name for name, grants in (('export', exports), ('sync', syncs)) if user_id in grants)
+
+
 def client_delete_rejection(update) -> str | None:
     baseline = rejection_category(update, allow_daily_users=True)
     if baseline is not None:
@@ -99,10 +117,11 @@ def log_rejection(category):
         log_event('authorization_' + category)
 
 
-def _guard(callback, *, allow_daily_users, command_name, crm_denial_reply=None, on_rejection=None):
+def _guard(callback, *, allow_daily_users, command_name, crm_denial_reply=None, on_rejection=None, prefer_owner=False):
     @wraps(callback)
     async def guarded(update, context):
-        category = rejection_category(update, allow_daily_users=allow_daily_users)
+        category = (None if prefer_owner and authorized(update)
+                    else rejection_category(update, allow_daily_users=allow_daily_users))
         if category is not None:
             if on_rejection is not None:
                 on_rejection(update)
@@ -125,5 +144,6 @@ def owner_only(callback, *, command_name=None, crm_denial_reply=None):
                   crm_denial_reply=crm_denial_reply)
 
 
-def crm_user_only(callback, *, command_name=None, on_rejection=None):
-    return _guard(callback, allow_daily_users=True, command_name=command_name, on_rejection=on_rejection)
+def crm_user_only(callback, *, command_name=None, on_rejection=None, prefer_owner=False):
+    return _guard(callback, allow_daily_users=True, command_name=command_name,
+                  on_rejection=on_rejection, prefer_owner=prefer_owner)

@@ -25,6 +25,22 @@ def update(user=7, chat=7):
 
 
 class ConfigurationTest(unittest.TestCase):
+    def test_excel_delegation_configuration_is_independent_and_crm_scoped(self):
+        export = 'TELEGRAM_EXCEL_EXPORT_USER_IDS'
+        sync = 'TELEGRAM_EXCEL_SYNC_USER_IDS'
+        env = {**ENV, 'APP_ENV': 'testing', 'TELEGRAM_ALLOWED_USER_IDS': '8,9'}
+        settings = read_settings(env)
+        self.assertFalse(settings.excel_export_user_ids)
+        self.assertFalse(settings.excel_sync_user_ids)
+        settings = read_settings({**env, export: '8', sync: '9'})
+        self.assertEqual(settings.excel_export_user_ids, frozenset({8}))
+        self.assertEqual(settings.excel_sync_user_ids, frozenset({9}))
+        for field in (export, sync):
+            for value in ('0', '-8', '7', '10', '8,', 'synthetic-private-value'):
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ConfigurationError, field) as caught:
+                    read_settings({**env, field: value})
+                self.assertNotIn('synthetic-private-value', str(caught.exception))
+
     def test_production_excel_sync_requires_valid_startup_and_current_opt_in(self):
         import app_config
 

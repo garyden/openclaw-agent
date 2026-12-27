@@ -58,6 +58,7 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
 
         self.patches = [patch.dict('os.environ', ENV, clear=True), patch('bot.initialize_runtime'),
                         patch('app_config._excel_sync_startup', None),
+                        patch('app_config._excel_grants_startup', (frozenset(), frozenset())),
                         patch('bot.TOKEN', '123456:synthetic-token'), patch('bot.crm', self.crm),
                         patch('bot.natural_crm', self.handler), patch('bot.voice_draft_diagnostics', self.probe),
                         patch('bot.pending_tours', set()), patch('bot.download_voice_file', new=download_fixture),
@@ -201,6 +202,144 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
     def sync_document(self, size=None):
         return Document('synthetic-file', 'synthetic-unique', file_name='edited.xlsx', file_size=size)
 
+    @contextmanager
+    def delegated_excel_fixture(self):
+        import bot
+
+        path = self.path.with_name('delegated-synthetic.xml')
+        ClientManager(path).add_client('Synthetic Client', notes='Original')
+        env = {
+            'APP_ENV': 'production', 'CRM_MEMORY_PATH': str(path), 'PRODUCTION_EXCEL_SYNC_ENABLED': 'true',
+            'TELEGRAM_ALLOWED_USER_IDS': '8,9', 'TELEGRAM_ALLOWED_CHAT_IDS': '70,71,100',
+            'TELEGRAM_EXCEL_EXPORT_USER_IDS': '8,9', 'TELEGRAM_EXCEL_SYNC_USER_IDS': '8,9',
+        }
+        grants = frozenset({8, 9})
+        with (patch.dict(os.environ, env), patch('app_config._excel_sync_startup', ('production', True)),
+              patch('app_config._excel_grants_startup', (grants, grants)),
+              patch.dict(bot.excel_sync_ui.exports, {}, clear=True),
+              patch.object(CallbackQuery, 'answer', new_callable=AsyncMock),
+              patch.object(ExtBot, 'edit_message_reply_markup', new_callable=AsyncMock)):
+            manager = ClientManager(path)
+            with patch('bot.crm', manager):
+                yield manager, path
+
+    async def test_delegated_excel_grants_are_independent_and_startup_bound(self):
+        import bot
+
+        export, sync = 'TELEGRAM_EXCEL_EXPORT_USER_IDS', 'TELEGRAM_EXCEL_SYNC_USER_IDS'
+        with self.delegated_excel_fixture(), patch.object(Message, 'reply_document', new_callable=AsyncMock) as deliver:
+            for exports, syncs, permitted in (('', '', False), ('', '8', False), ('8', '', True), ('8', '8', True)):
+                with self.subTest(exports=exports, syncs=syncs):
+                    bot.excel_sync_ui.exports.clear()
+                    deliver.reset_mock()
+                    with patch.dict(os.environ, {export: exports, sync: syncs}):
+                        await self.dispatch('/export_clients', user=8)
+                        self.assertEqual(deliver.await_count, int(permitted))
+                        reply = await self.dispatch('/sync_clients', user=8)
+                        if exports and syncs:
+                            self.assertIn('Upload your edited', reply)
+                        elif syncs:
+                            self.assertIn('active Excel workbook first', reply)
+                        else:
+                            self.assertEqual('', reply)
+            bot.excel_sync_ui.exports.clear()
+            deliver.reset_mock()
+            for denied in ({'user': 99}, {'user': 8, 'chat': 99}, {'user': 8, 'chat_type': Chat.GROUP}):
+                self.assertEqual('', await self.dispatch('/export_clients', **denied))
+            with patch('app_config._excel_grants_startup', (frozenset(), frozenset())):
+                self.assertEqual('', await self.dispatch('/export_clients', user=8))
+            with patch.dict(os.environ, {'PRODUCTION_EXCEL_SYNC_ENABLED': 'false'}):
+                self.assertEqual('', await self.dispatch('/export_clients', user=8))
+            with (patch('app_config._excel_sync_startup', None),
+                  patch.dict(os.environ, {'APP_ENV': 'testing'})):
+                self.assertEqual('', await self.dispatch('/export_clients', user=8))
+            self.assertFalse(bot.excel_sync_ui.exports)
+            deliver.assert_not_awaited()
+
+    async def test_delegated_excel_round_trip_rejects_other_workbooks_and_preserves_owner_routes(self):
+        import bot
+
+        with self.delegated_excel_fixture() as (manager, path):
+            with (patch.object(Message, 'reply_document', new_callable=AsyncMock) as deliver,
+                  patch.object(ExtBot, 'get_file', new_callable=AsyncMock)):
+                await self.dispatch('/export_clients', user=8)
+                other_export = deliver.await_args.kwargs['document'].getvalue()
+                await self.dispatch('/export_clients', user=9, chat=71)
+                await self.dispatch('/sync_clients', user=9, chat=71)
+
+                async def download(bot_instance, telegram_file, local_path, **kwargs):
+                    local_path.write_bytes(other_export)
+
+                with (patch.object(bot.excel_sync_ui, 'download_telegram_file', new=download),
+                      patch.object(manager, 'read_excel_sync_snapshot') as read):
+                    self.assertIn('Could not preview', await self.dispatch(
+                        None, user=9, chat=71, document=self.sync_document()))
+                    read.assert_not_called()
+            for command in ('/import_clients', '/client_import_template', '/diagnose_voice_draft', '/send_last_email'):
+                self.assertEqual('', await self.dispatch(command, user=8))
+            self.assertEqual(bot.DELETE_CLIENT_DENIAL, await self.dispatch('/delete_client Synthetic Client', user=8))
+            with patch('bot.handle_client_import_document', new_callable=AsyncMock) as legacy:
+                self.assertEqual('', await self.dispatch(None, user=8, document=self.sync_document()))
+                legacy.assert_not_awaited()
+            before = path.read_bytes()
+            preview, pending = await self.prepare_excel_confirmation({'L2': 'Delegate reviewed'}, user=8)
+            data = f'xls1:{pending.token}:confirm'
+            self.assertEqual('', await self.dispatch_lookup_callback(data, preview, user=9))
+            self.assertIn('No active Excel sync', await self.dispatch(f'/confirm_excel_sync {pending.token}', user=9, chat=71))
+            self.assertEqual(path.read_bytes(), before)
+            self.assertIn('Excel sync applied', await self.dispatch_lookup_callback(data, preview, user=8))
+            self.assertEqual(manager.get_client('Synthetic Client')['notes'], 'Delegate reviewed')
+            committed = path.read_bytes()
+            self.assertEqual('', await self.dispatch_lookup_callback(data, preview, user=8))
+            self.assertEqual(committed, path.read_bytes())
+
+    async def test_delegated_excel_observed_revocation_invalidates_conflict_review(self):
+        import bot
+
+        with self.delegated_excel_fixture() as (manager, path):
+            preview, _ = await self.prepare_excel_confirmation(
+                {'L2': 'Workbook edit'}, user=8,
+                after_export=lambda: manager.update_client('Synthetic Client', notes='Concurrent edit'),
+            )
+            review = bot.excel_sync_ui.exports[(8, 70)].review
+            before = path.read_bytes()
+            with (patch.object(manager, 'apply_excel_merge_plan') as apply,
+                  patch.dict(os.environ, {'TELEGRAM_EXCEL_SYNC_USER_IDS': '9'})):
+                self.assertEqual('', await self.dispatch_lookup_callback(f'xlc1:{review.token}:use', preview, user=8))
+                apply.assert_not_called()
+            self.assertNotIn((8, 70), bot.excel_sync_ui.exports)
+            self.assertEqual('', await self.dispatch_lookup_callback(f'xlc1:{review.token}:use', preview, user=8))
+            self.assertEqual(before, path.read_bytes())
+
+    async def test_delegated_excel_revalidates_both_grants_and_feature_flag_under_lock(self):
+        import bot
+        import client_manager
+        import crm_storage
+
+        transaction = client_manager.memory_write_transaction
+        with self.delegated_excel_fixture() as (_, path):
+            for field, revoked in (
+                ('TELEGRAM_EXCEL_EXPORT_USER_IDS', '9'), ('TELEGRAM_EXCEL_SYNC_USER_IDS', '9'),
+                ('PRODUCTION_EXCEL_SYNC_ENABLED', 'false'),
+            ):
+                with self.subTest(field=field):
+                    _, pending = await self.prepare_excel_confirmation({'L2': 'Delegate reviewed'}, user=8)
+                    before = path.read_bytes()
+
+                    @contextmanager
+                    def revoke_under_lock(memory_path):
+                        with transaction(memory_path), patch.dict(os.environ, {field: revoked}):
+                            yield
+
+                    command = f'/confirm_excel_sync {pending.token}'
+                    with (patch('client_manager.memory_write_transaction', side_effect=revoke_under_lock),
+                          patch.object(crm_storage.os, 'replace') as replace):
+                        self.assertIn('was not applied', await self.dispatch(command, user=8))
+                        replace.assert_not_called()
+                    self.assertEqual(before, path.read_bytes())
+                    self.assertNotIn((8, 70), bot.excel_sync_ui.exports)
+                    self.assertIn('No active Excel sync', await self.dispatch(command, user=8))
+
     async def test_production_excel_requires_both_gates_and_an_allowed_private_owner(self):
         import bot
 
@@ -294,17 +433,17 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(manager.get_client('Synthetic Client')['notes'], 'Reviewed')
                 self.assertIsNotNone(manager.get_client('Synthetic New Client'))
 
-    async def prepare_excel_confirmation(self, changes, *, deliver_confirmation=True, after_export=None):
+    async def prepare_excel_confirmation(self, changes, *, deliver_confirmation=True, after_export=None, user=7, chat=70):
         import bot
 
-        confirmation = self.lookup_preview_message(502)
-        preview = self.lookup_preview_message(501)
+        confirmation = self.lookup_preview_message(502, chat=chat)
+        preview = self.lookup_preview_message(501, chat=chat)
         with patch.object(Message, 'reply_document', new=AsyncMock(return_value=preview)) as deliver:
-            await self.dispatch('/export_clients')
+            await self.dispatch('/export_clients', user=user, chat=chat)
             data = self.edit_sync_export(deliver.await_args.kwargs['document'].getvalue(), changes)
             if after_export is not None:
                 after_export()
-            await self.dispatch('/sync_clients')
+            await self.dispatch('/sync_clients', user=user, chat=chat)
 
             async def download(bot_instance, telegram_file, path, **kwargs):
                 path.write_bytes(data)
@@ -315,10 +454,10 @@ class TelegramCRMDispatchTest(unittest.IsolatedAsyncioTestCase):
                 old_return, old_effect = self.reply.return_value, self.reply.side_effect
                 self.reply.return_value, self.reply.side_effect = confirmation, effect
                 try:
-                    await self.dispatch(None, document=self.sync_document(len(data)))
+                    await self.dispatch(None, user=user, chat=chat, document=self.sync_document(len(data)))
                 finally:
                     self.reply.return_value, self.reply.side_effect = old_return, old_effect
-        return confirmation, bot.excel_sync_ui.exports[(7, 70)].pending
+        return confirmation, bot.excel_sync_ui.exports[(user, chat)].pending
 
     async def test_excel_conflict_choices_are_one_use_and_final_apply_is_separate(self):
         import bot

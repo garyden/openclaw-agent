@@ -443,7 +443,7 @@ async def confirm_excel_sync_command(update: Update, context: ContextTypes.DEFAU
 
 
 async def handle_client_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if (update.message is not None and excel_sync_ui.has_upload_session(update)
+    if (update.message is not None and authorized(update) and excel_sync_ui.has_upload_session(update)
             and pending_client_imports.get(pending_key(update), {}).get("status") == "awaiting_upload"):
         await update.message.reply_text(
             "Both Excel sync and legacy import are waiting for a workbook. "
@@ -451,7 +451,7 @@ async def handle_client_document(update: Update, context: ContextTypes.DEFAULT_T
             "Then upload the workbook again."
         )
         return
-    if not await excel_sync_ui.handle_document(update, context, crm):
+    if not await excel_sync_ui.handle_document(update, context, crm) and authorized(update):
         await handle_client_import_document(update, context)
 
 
@@ -2535,14 +2535,15 @@ def main():
             ("confirm_excel_sync", confirm_excel_sync_command),
         ):
             app.add_handler(CommandHandler(
-                command, owner_only(callback, command_name=command), filters=filters.UpdateType.MESSAGE,
+                command, crm_user_only(callback, command_name=command, prefer_owner=True),
+                filters=filters.UpdateType.MESSAGE,
             ))
         app.add_handler(CallbackQueryHandler(
-            owner_only(handle_excel_sync_callback),
+            crm_user_only(handle_excel_sync_callback, prefer_owner=True),
             pattern="^" + re.escape(excel_sync_ui.CALLBACK_PREFIX),
         ))
         app.add_handler(CallbackQueryHandler(
-            owner_only(handle_excel_conflict_callback),
+            crm_user_only(handle_excel_conflict_callback, prefer_owner=True),
             pattern="^" + re.escape(excel_sync_ui.CONFLICT_CALLBACK_PREFIX),
         ))
         app.add_handler(CommandHandler(
@@ -2629,7 +2630,7 @@ def main():
         app.add_handler(MessageHandler(
             filters.VOICE, crm_user_only(handle_voice_message, on_rejection=observe_client_delete_rejection),
         ))
-        app.add_handler(MessageHandler(filters.Document.ALL, owner_only(handle_client_document)))
+        app.add_handler(MessageHandler(filters.Document.ALL, crm_user_only(handle_client_document, prefer_owner=True)))
         app.add_handler(MessageHandler(
             filters.TEXT & ~filters.COMMAND,
             crm_user_only(handle_message, on_rejection=observe_client_delete_rejection),

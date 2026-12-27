@@ -142,6 +142,16 @@ def read_client_delete_grants(env, crm_users) -> frozenset[int]:
     return grants
 
 
+def read_excel_grants(env, crm_users) -> tuple[frozenset[int], frozenset[int]]:
+    def read(field_name):
+        grants = parse_ids(env.get(field_name, ''), field_name, positive=True)
+        if not grants.issubset(crm_users):
+            raise ConfigurationError(f'{field_name} must be a subset of TELEGRAM_ALLOWED_USER_IDS')
+        return grants
+
+    return read('TELEGRAM_EXCEL_EXPORT_USER_IDS'), read('TELEGRAM_EXCEL_SYNC_USER_IDS')
+
+
 @dataclass(frozen=True)
 class Settings:
     # repr=False prevents accidental token disclosure in logs or exceptions.
@@ -155,9 +165,12 @@ class Settings:
     voice_transcription_model: str = 'gpt-transcribe'
     voice_enabled: bool = True
     production_excel_sync_enabled: bool = False
+    excel_export_user_ids: frozenset[int] = field(default_factory=frozenset, repr=False)
+    excel_sync_user_ids: frozenset[int] = field(default_factory=frozenset, repr=False)
 
 
 _excel_sync_startup: tuple[str, bool] | None = None
+_excel_grants_startup: tuple[frozenset[int], frozenset[int]] = (frozenset(), frozenset())
 
 
 def read_production_excel_sync_enabled(environ=None) -> bool:
@@ -169,9 +182,23 @@ def read_production_excel_sync_enabled(environ=None) -> bool:
 
 
 def set_excel_sync_startup(settings: Settings) -> None:
-    global _excel_sync_startup
+    global _excel_sync_startup, _excel_grants_startup
     if _excel_sync_startup is None:
         _excel_sync_startup = (settings.app_env, settings.production_excel_sync_enabled)
+        _excel_grants_startup = (settings.excel_export_user_ids, settings.excel_sync_user_ids)
+
+
+def effective_excel_grants() -> tuple[frozenset[int], frozenset[int]]:
+    """Intersect the validated startup and current Production delegation lists."""
+    if excel_sync_environment() != 'production':
+        return frozenset(), frozenset()
+    try:
+        users = parse_ids(os.getenv('TELEGRAM_ALLOWED_USER_IDS', ''), 'TELEGRAM_ALLOWED_USER_IDS', positive=True)
+        exports, syncs = read_excel_grants(os.environ, users)
+    except ConfigurationError:
+        return frozenset(), frozenset()
+    startup_exports, startup_syncs = _excel_grants_startup
+    return startup_exports & exports, startup_syncs & syncs
 
 
 def excel_sync_environment() -> str | None:
@@ -202,6 +229,7 @@ def read_settings(environ=None) -> Settings:
     users = parse_ids(env.get('TELEGRAM_ALLOWED_USER_IDS', ''),
                       'TELEGRAM_ALLOWED_USER_IDS', positive=True)
     delete_users = read_client_delete_grants(env, users)
+    excel_exports, excel_syncs = read_excel_grants(env, users)
     voice_model = env.get('VOICE_TRANSCRIPTION_MODEL', 'gpt-transcribe').strip()
     if voice_model != 'gpt-transcribe':
         raise ConfigurationError('VOICE_TRANSCRIPTION_MODEL must be gpt-transcribe')
@@ -240,7 +268,8 @@ def read_settings(environ=None) -> Settings:
         except (ZoneInfoNotFoundError, ValueError):
             raise ConfigurationError('DAILY_BRIEF_TIMEZONE must be a valid timezone') from None
     return Settings(token, owners, chats, app_env, resolve_memory_path(env), users, delete_users,
-                    voice_model, voice_enabled == 'true', production_excel_sync_enabled)
+                    voice_model, voice_enabled == 'true', production_excel_sync_enabled,
+                    excel_exports, excel_syncs)
 
 
 def load_settings(env_path: Path | str | None = None) -> Settings:

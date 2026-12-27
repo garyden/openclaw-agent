@@ -53,13 +53,22 @@ configuration change and restart for operational revocation.
 
 ### Owner Excel synchronization
 
-Excel export and round-trip sync require an Owner in an allowed private chat.
-Development and Testing support the workflow. Production requires
+Excel export and sync require an allowed private chat. Development and Testing
+are Owner-only. Production requires
 `PRODUCTION_EXCEL_SYNC_ENABLED=true` in the service environment at startup
 and at the time of each operation, including the final locked write. The
 default is `false`. To enable it, configure the flag and restart the service.
 An observed disablement discards Production Excel sessions. Restoring the flag
 does not revive them. Restart also clears pending exports and approvals.
+
+In Production, `TELEGRAM_EXCEL_EXPORT_USER_IDS` grants workbook export and
+`TELEGRAM_EXCEL_SYNC_USER_IDS` grants upload, conflict review, and confirmation.
+Both lists default to empty and must contain only IDs in
+`TELEGRAM_ALLOWED_USER_IDS`. A delegate needs both grants to complete a
+round trip because a workbook and its approvals are bound to the original user
+and chat. Grants must be present at startup and at the time of use. Restart
+after adding a grant. Observed revocation retires affected sessions. These
+grants confer no Owner privileges or access to legacy import.
 
 Use `/export_clients`, edit the `Clients` sheet, then use `/sync_clients`
 and upload the workbook. Resolve any conflicts, review the complete final

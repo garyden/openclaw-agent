@@ -13,7 +13,7 @@ from time import monotonic
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters
 
 from app_config import excel_sync_environment
-from authorization import allowed_chat, authorized, rejection_category
+from authorization import allowed_chat, excel_user_permissions
 from client_manager import ExcelSyncError, ExcelSyncOutcomeUncertain
 from crm_logging import log_event
 from excel_sync import (
@@ -45,6 +45,8 @@ EXPORT_HELP = (
 class ExportSession:
     environment: str
     expires_at: float
+    owner_at_export: bool
+    requires_sync: bool = False
     baseline: ExportBaseline | None = None
     upload: object | None = None
     receiving: bool = False
@@ -60,6 +62,7 @@ class PendingSync:
     token: str
     expires_at: float
     message_id: int
+    owner_at_export: bool
 
 
 @dataclass(frozen=True, repr=False)
@@ -92,22 +95,32 @@ def _enabled_environment():
     return environment
 
 
-def _environment(update, *, callback=False):
+def _access(update, *, callback=False):
     environment = _enabled_environment()
-    if ((not callback and update.message is None) or not authorized(update)
-            or getattr(update.effective_chat, "type", None) != "private"):
-        return None
-    return environment
+    user, chat = update.effective_user, update.effective_chat
+    if ((not callback and getattr(update, "message", None) is None)
+            or getattr(user, "is_bot", None) is not False
+            or getattr(chat, "type", None) != "private" or not allowed_chat(chat.id)):
+        return environment, frozenset()
+    return environment, excel_user_permissions(user.id, environment)
+
+
+def _session_allowed(session, permissions):
+    return ("export" in permissions and (not session.requires_sync or "sync" in permissions)
+            and (not session.owner_at_export or "owner" in permissions))
 
 
 def can_confirm(update):
-    return _environment(update) is not None
+    return {"export", "sync"} <= _access(update)[1]
 
 
 def _live(update, key, session, *, callback=False):
     if exports.get(key) is not session:
         return False
-    if session.expires_at <= monotonic() or _environment(update, callback=callback) != session.environment:
+    environment, permissions = _access(update, callback=callback)
+    if (session.expires_at <= monotonic() or environment != session.environment
+            or not _session_allowed(session, permissions)):
+        observe_access(update)
         exports.pop(key, None)
         return False
     return True
@@ -120,12 +133,12 @@ def observe_access(update):
     user_id = getattr(user, "id", None)
     if type(user_id) is not int or user_id <= 0 or getattr(user, "is_bot", None) is not False:
         return
-    owner_revoked = rejection_category(update) == "owner_not_allowed"
+    permissions = excel_user_permissions(user_id, environment)
     now = monotonic()
     for key, session in tuple(exports.items()):
         if key[0] != user_id:
             continue
-        if owner_revoked or not allowed_chat(key[1]) or session.environment != environment:
+        if not _session_allowed(session, permissions) or not allowed_chat(key[1]) or session.environment != environment:
             del exports[key]
             continue
         if session.pending is not None and session.pending.expires_at <= now:
@@ -141,8 +154,8 @@ def has_upload_session(update):
 
 async def export_clients(update, crm):
     global _active_exports
-    environment = _environment(update)
-    if environment is None:
+    environment, permissions = _access(update)
+    if "export" not in permissions:
         return
     key = _key(update)
     now = monotonic()
@@ -151,7 +164,7 @@ async def export_clients(update, crm):
     if _active_exports >= MAX_ACTIVE_EXPORTS or (key not in exports and len(exports) >= MAX_ACTIVE_EXPORTS):
         await update.message.reply_text("Excel export capacity is full. Try again later.")
         return
-    session = ExportSession(environment, now + EXPORT_TTL_SECONDS)
+    session = ExportSession(environment, now + EXPORT_TTL_SECONDS, "owner" in permissions)
     exports[key] = session
     _active_exports += 1
     try:
@@ -175,7 +188,8 @@ async def export_clients(update, crm):
 
 
 async def start_upload(update):
-    if _environment(update) is None:
+    _, permissions = _access(update)
+    if "sync" not in permissions:
         return
     key = _key(update)
     session = exports.get(key)
@@ -183,6 +197,7 @@ async def start_upload(update):
         await update.message.reply_text("Use /export_clients to obtain an active Excel workbook first.")
         return
     ticket = object()
+    session.requires_sync = True
     session.pending = None
     session.review = None
     session.reviewing = None
@@ -202,7 +217,7 @@ async def start_upload(update):
 
 
 async def cancel(update):
-    if _environment(update) is None:
+    if not _access(update)[1]:
         return
     session = exports.pop(_key(update), None)
     await update.message.reply_text("Excel sync canceled. No CRM records were changed.")
@@ -219,9 +234,7 @@ def claim(update, token: str, *, message_id: int | None = None) -> PendingSync |
     if (pending.token != token or pending.plan.export_id != session.baseline.export_id
             or (message_id is not None and pending.message_id != message_id)):
         return None
-    environment = _environment(update, callback=message_id is not None)
-    if environment != pending.environment:
-        observe_access(update)
+    if not _live(update, key, session, callback=message_id is not None):
         return None
     if monotonic() >= pending.expires_at:
         session.pending = None
@@ -232,7 +245,9 @@ def claim(update, token: str, *, message_id: int | None = None) -> PendingSync |
 
 def apply_claimed(update, crm, pending: PendingSync, *, callback=False) -> str:
     def may_apply():
-        if _environment(update, callback=callback) != pending.environment:
+        environment, permissions = _access(update, callback=callback)
+        if (environment != pending.environment or not {"export", "sync"} <= permissions
+                or (pending.owner_at_export and "owner" not in permissions)):
             observe_access(update)
             return False
         return monotonic() < pending.expires_at
@@ -311,7 +326,9 @@ async def _offer_confirmation(message, session, plan, attachment, current):
         reply_parameters=ReplyParameters(message_id=attachment.message_id),
     )
     if current() and isinstance(confirmation, Message) and monotonic() < expires_at:
-        session.pending = PendingSync(plan, session.environment, token, expires_at, confirmation.message_id)
+        session.pending = PendingSync(
+            plan, session.environment, token, expires_at, confirmation.message_id, session.owner_at_export,
+        )
 
 
 async def _offer_conflict(message, session, review, current):
@@ -404,7 +421,7 @@ async def handle_document(update, context, crm) -> bool:
     if update.message is None or session is None or session.upload is None:
         return False
     if not _live(update, key, session):
-        if _environment(update) is not None:
+        if "sync" in _access(update)[1]:
             await update.message.reply_text("Excel upload session expired. Start a new export.")
         return True
     if session.receiving:
